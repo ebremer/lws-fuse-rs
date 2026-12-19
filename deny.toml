@@ -13,7 +13,7 @@ ignore = [
 
 [licenses]
 # Only licences that fit an MIT program. No LGPL or GPL: see D3 in TODO.md.
-allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 
 [bans]
 multiple-versions = "allow"

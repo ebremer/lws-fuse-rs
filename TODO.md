@@ -9,8 +9,8 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phase 0 is written and passes its checks on Windows and Linux; its CI has not run yet
-(P0-2). Nothing can be mounted so far.
+**Status:** Phases 0 and 2 are written and pass their checks on Windows and Linux: a storage can be
+read, but not yet mounted (Phase 3 is next). CI has not run yet (P0-2).
 
 ---
 
@@ -87,7 +87,9 @@ Rules that follow from this:
 | `clap`, `tracing`, `tracing-subscriber` | 4.6, 0.1, 0.3 | command line, logging | MIT (clap also Apache-2.0) |
 | `tempfile`, `windows-sys` | 3.27, 0.101 | spool files; owner-only ACLs | MIT or Apache-2.0 |
 | `oxttl` (Phase 8 only) | 0.2 | Turtle listings; sets the MSRV | MIT or Apache-2.0 |
-| `axum` (tests only) | 0.8 | mock servers | MIT |
+| `serde_json`, `percent-encoding`, `httpdate`, `bytes` | 1.0, 2.3, 1.0, 1.12 | listings, names, `Retry-After`, bodies | MIT (all but `bytes` also Apache-2.0) |
+| `lru`, `fs4` | 0.19, 1.1 | the path cache; free disk space | MIT (`fs4` also Apache-2.0) |
+| `hyper`, `hyper-util`, `http-body-util` (tests only) | 1.13, 0.1, 0.1 | mock servers; `axum` would add headers that the tests must be able to leave out | MIT |
 
 ## 4. Gaps in `lws-client` for a filesystem
 
@@ -95,15 +97,15 @@ Found by comparing its source with the Java client's.
 
 | # | Gap | Effect on a mount | Fix |
 |---|---|---|---|
-| G1 | Its timeout (30 s by default) covers the whole request, body included. Passing your own `reqwest` client avoids that, but turns off its per-hop redirects | Large transfers are cut off | Phase 1 |
+| G1 | Its timeout (30 s by default) covers the whole request, body included. Passing your own `reqwest` client avoids that, but turns off its per-hop redirects | Large transfers are cut off | Done here (P2-3): its limit is out of the way, ours is on silence |
 | G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Phase 1 |
 | G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Phase 1 |
 | G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Phase 1 |
 | G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Phase 1 |
 | G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Phase 1 |
-| G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | P2-3 |
-| G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | P2-4 |
-| G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | P2-4, P7-1 |
+| G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | Done (P2-3) |
+| G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | Done (P2-4) |
+| G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Pages done (P2-4); the token is P7-1 |
 | G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | P4-3 |
 | G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | P7-2 |
 
@@ -134,9 +136,11 @@ say what must hold.
 ### Phase 1: changes in `lws-client`
 
 *A separate repository, shared by ten clients and one API contract (`design/client-api.md`). Agree on the
-changes first, and decide which the other languages should also get.*
+changes first, and decide which the other languages should also get. Postponed on 2026-12-19: Phase 2
+came first.*
 
-- [ ] **P1-1** G1: separate connect and idle-read timeouts, with no limit on the total.
+- [x] **P1-1** G1: separate connect and idle-read timeouts, with no limit on the total. *Not needed any
+  more: solved here in P2-3.*
 - [ ] **P1-2** G2: a replayable file body, reopened for each attempt.
 - [ ] **P1-3** G3 and G4: don't replace a token under 10 s old; stop at `insufficient_scope`; try each
   challenge in order.
@@ -148,25 +152,33 @@ changes first, and decide which the other languages should also get.*
 
 ### Phase 2: storage layer, reading
 
-- [ ] **P2-1** `lws-mock`: port `MockLwsServer` with its switches (paging, ignored `Range`, flat URIs,
-  failures, challenges) and its request log, which the tests assert on. Also runnable by hand.
-- [ ] **P2-2** Paths and names. Percent-encode each segment, refuse `.`, `..` and empty ones, and never
+- [x] **P2-1** `lws-mock`: port `MockLwsServer` with its switches (paging, ignored `Range`, flat URIs,
+  failures) and its request log, which the tests assert on. Also runnable by hand (`cargo run -p
+  lws-mock`). *Only what reading needs: `POST`, `PUT` and `DELETE` come with Phase 4, linksets with
+  Phase 6, and `401` challenges with Phase 7, each with the tests that use it.*
+- [x] **P2-2** Paths and names. Percent-encode each segment, refuse `.`, `..` and empty ones, and never
   resolve a path as a relative reference (Java's P0-3: a folder named `x:` escaped the mount). Test
   names holding `%2e%2e` and `\`, which the `url` crate treats as `..` and `/`.
-- [ ] **P2-3** Requests with retries: 3 attempts, 0.5 s then 1 s, or `Retry-After` up to 10 s. `POST`
-  only on `429`/`503`. Timeouts are not retried.
-- [ ] **P2-4** Listings: our own tolerant JSON reader (port the JSON half of `ContainerListing`),
+- [x] **P2-3** Requests with retries: 3 attempts, 0.5 s then 1 s, or `Retry-After` up to 10 s. Timeouts
+  are not retried: 60 s for the answer to begin, and for each further piece of it. *`POST`, to be retried
+  only on `429`/`503`, comes with Phase 4.*
+- [x] **P2-4** Listings: our own tolerant JSON reader (port the JSON half of `ContainerListing`),
   `rel="next"` pages on the storage's origin only, members of other origins dropped.
-- [ ] **P2-5** Navigation through listings, not URI structure: path cache (100,000, LRU), listings kept
+- [x] **P2-5** Navigation through listings, not URI structure: path cache (100,000, LRU), listings kept
   2 s, one fetch at a time per directory, and a probe of the hierarchical URI if a listing is forbidden.
-- [ ] **P2-6** `stat` from the parent's listing; size from `HEAD`, else from a one-byte range request.
-- [ ] **P2-7** Ranged reads that notice an ignored `Range` and stop; downloads streamed to a file, with
-  free space checked first.
-- [ ] **P2-8** Storage discovery: mount the `StorageRoot` a description names, exactly as written; warn
-  if it names only unknown versions; retry a typed URL with a trailing `/`.
+  *Unlike in the Java client, those waiting for a fetch share its failure too, instead of each trying a
+  dead server in turn.*
+- [x] **P2-6** `stat` from the parent's listing; size from `HEAD`, else from a one-byte range request.
+- [x] **P2-7** Ranged reads that notice an ignored `Range` and stop; downloads streamed to a file, with
+  free space checked first. *Beyond the Java client: a server that sends less than it was asked for is
+  asked for the rest (it looked like the end of the file), and one that sends another range is an error.*
+- [x] **P2-8** Storage discovery: mount the `StorageRoot` a description names, exactly as written; warn
+  if it names only unknown versions; retry a typed URL with a trailing `/`. *Unlike in the Java client, a
+  URL with nothing there is an error, rather than an empty mount.*
 
 **Done when** the reading tests of `LWSClientTest`, `LWSClientUriTest`, `ContainerListingTest`,
-`LinksTest` and `StorageDescriptionTest` pass (those for older drafts wait for Phase 8).
+`LinksTest` and `StorageDescriptionTest` pass (those for older drafts wait for Phase 8, and those about
+the `MoveResource` capability for Phase 6).
 
 ### Phase 3: first mount (Windows, read-only)
 

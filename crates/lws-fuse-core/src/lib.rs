@@ -8,5 +8,8 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod path;
+pub mod storage;
 
 pub use error::{Error, ErrorKind, Result};
+pub use path::StoragePath;

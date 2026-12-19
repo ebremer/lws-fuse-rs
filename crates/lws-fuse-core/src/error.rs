@@ -1,6 +1,7 @@
 //! Failures, tagged with a kind that the adapters translate into an errno or an NTSTATUS.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// `Result` with [`Error`] as the default error type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -54,11 +55,11 @@ impl ErrorKind {
 }
 
 /// A failed operation: its [`ErrorKind`], and a message for the log.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Error {
     kind: ErrorKind,
     message: String,
-    source: Option<lws_client::Error>,
+    source: Option<Arc<lws_client::Error>>,
 }
 
 impl Error {
@@ -75,6 +76,11 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
+
+    /// The failure of the request behind this one, if there is one.
+    pub(crate) fn request(&self) -> Option<&lws_client::Error> {
+        self.source.as_deref()
+    }
 }
 
 impl fmt::Display for Error {
@@ -85,7 +91,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(|e| e as _)
+        self.source.as_deref().map(|e| e as _)
     }
 }
 
@@ -102,7 +108,7 @@ impl From<lws_client::Error> for Error {
         Self {
             kind,
             message: e.to_string(),
-            source: Some(e),
+            source: Some(Arc::new(e)),
         }
     }
 }
