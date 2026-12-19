@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://github.com/ebremer/lws-fuse-rs"
+publish = false
+
+[workspace.dependencies]
+lws-fuse-core = { path = "crates/lws-fuse-core" }
+
+# The LWS protocol. Pinned to a commit: each move of the pin is a deliberate update (TODO.md, D1).
+lws-client = { version = "0.1.0", git = "https://github.com/ebremer/lws-client", rev = "c84506d10a8e6acc9529aa088d3dc5e9fc713f10" }
+
+clap = { version = "4.6", features = ["derive"] }
+fuser = "0.21"
+http = "1.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winfsp_wrs = "0.4.1"
+winfsp_wrs_sys = "0.4.1"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

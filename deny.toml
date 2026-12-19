@@ -1,0 +1,26 @@
+# cargo-deny: licences, advisories and sources of the dependencies. Run `cargo deny check`.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+# Both come with winfsp_wrs, and neither is a known vulnerability (see Risks in TODO.md).
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono, unmaintained: winfsp_wrs only converts file times with it" },
+    { id = "RUSTSEC-2025-0026", reason = "registry, unmaintained: only finds WinFsp's directory at build time" },
+]
+
+[licenses]
+# Only licences that fit an MIT program. No LGPL or GPL: see D3 in TODO.md.
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/ebremer/lws-client"]

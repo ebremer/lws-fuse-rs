@@ -1,0 +1,25 @@
+[package]
+name = "lws-fuse"
+description = "Mounts a W3C Linked Web Storage (LWS) storage as a local drive."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lws-fuse-core.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+fuser.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winfsp_wrs.workspace = true
+winfsp_wrs_sys.workspace = true
+
+[lints]
+workspace = true

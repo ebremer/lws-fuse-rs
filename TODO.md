@@ -1,0 +1,313 @@
+# lws-fuse-rs: plan
+
+An all-Rust [W3C Linked Web Storage](https://w3c.github.io/lws-protocol/lws10-core/) client that
+mounts an LWS storage as a local drive. It is the Rust counterpart of the Java client in
+`D:\lws\lws-fuse` (called "the Java client" below; class names refer to its
+`src/main/java/com/ebremer/lws/fuse/`).
+
+**Done means:** one native binary, no JVM, that does what the Java client does on Windows and
+Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
+`main` when this was written, 2026-12-19).
+
+**Status:** Phase 0 is written and passes its checks on Windows and Linux; its CI has not run yet
+(P0-2). Nothing can be mounted so far.
+
+---
+
+## 1. Decisions
+
+D1 and D2 were confirmed on 2026-12-19. The others are defaults, which the rest of the plan assumes.
+
+| # | Decision | Default | Why | Alternative |
+|---|---|---|---|---|
+| D1 | Protocol code | **Build on the `lws-client` Rust crate** (`D:\lws\lws-client\rust`), as a git dependency pinned to a commit | It already has discovery, listings, CRUD, linksets, token exchange, `did:key`/CID/SAML credentials and JWTs, follows `e72696c`, and is yours and MIT | Port `LWSClient` and `LwsAuthProvider` afresh: self-contained, but a second copy of security-critical code to update with every draft |
+| D2 | Where its gaps are fixed | **In `lws-client`**, where the fault is the library's (Phase 1); here otherwise | Other users of the crate benefit | Work around all of them here; possible, but means our own `Authenticator` |
+| D3 | Windows binding | **`winfsp_wrs`** (MIT) | Prebuilt bindings, works here (section 2) | `winfsp`: more active, but LGPL-3.0-only, and its build runs bindgen, which needs LLVM (not installed here) |
+| D4 | Servers of older drafts | **Supported, but late** (Phase 8) | Parity with Java, without slowing the first release | Drop it: no Turtle parser, no `PUT` creation, less authorization code |
+| D5 | macOS | **Last, and optional** (Phase 9) | `fuser` 0.21 needs macOS 27 and macFUSE 5.5 or later, and there is no Mac here to test on | Leave it out |
+
+D1 has one cost: crates.io refuses crates with git dependencies, so publishing there needs
+`lws-client` published first. GitHub release binaries are not affected.
+
+## 2. What was checked (2026-12-19)
+
+- **`lws-client` Rust crate:** its whole suite passes here, 80 tests, including the interop scenario
+  against its Node mock server. The repository can be cloned anonymously, and its pushed `HEAD` is
+  `c84506d10a8e6acc9529aa088d3dc5e9fc713f10`, the commit to pin first.
+- **`winfsp_wrs` 0.4.1:** a throwaway filesystem built without LLVM, mounted at a directory, listed,
+  read back a 3 MiB file intact, and unmounted cleanly. It also showed:
+  - WinFsp fails *every* open with "Incorrect function" unless Create, Open **and** Overwrite are all
+    defined, even for a read-only mount.
+  - Reading the file in 4 KiB pieces reached the filesystem as 769 separate reads, so read-ahead is
+    essential. Reading it whole included one 3 MiB read, so reads can also be very large.
+  - `Close` can arrive long after the program closed the file (3 cleanups, but only 2 closes, by
+    unmount). Uploads must happen in `Cleanup`.
+- **`fuser` 0.21** (P0-5): the same throwaway filesystem mounted as an ordinary user in WSL Ubuntu 24.04,
+  without libfuse, listed, read back intact, and unmounted cleanly. It also showed:
+  - Requests can be answered from tokio tasks, so one session thread doesn't make reads wait in line.
+  - An error from `flush` reaches the program's `close()`, unlike on Windows.
+  - The kernel does its own read-ahead, but only 128 KiB at a time: 24 reads for the 3 MiB file, however
+    it is read. Our larger windows still save requests.
+
+## 3. Design
+
+```
+ programs ── kernel ─┬─ WinFsp ── adapter/winfsp.rs (winfsp_wrs, path-based)  ─┐
+                     └─ FUSE ──── adapter/fuse.rs   (fuser, inode-based)      ─┤
+                                                                               ▼
+ lws-fuse-core   vfs/      handles, spooled buffers, read-ahead, caches, rename, recovery
+                 storage/  path ↔ URI, listings, retries, conditional writes, moves
+                 auth/     credentials, browser login, token and key files
+                                                                               ▼
+ lws-client      HTTP, protocol model, token exchange (tokio + reqwest)
+```
+
+```
+Cargo.toml               workspace: edition 2024, MSRV 1.87, shared lints
+crates/lws-fuse-core/    library, #![forbid(unsafe_code)], no FUSE dependency
+crates/lws-fuse/         binary: command line, the two adapters, signals
+crates/lws-mock/         test-only mock LWS server and OpenID provider
+```
+
+Rules that follow from this:
+- **All behavior lives in `core`.** Adapters only translate types and error codes. So the filesystem
+  tests run on any machine, with no FUSE driver (the Java client's 35 need one, or are skipped).
+- **Core is async; the kernel callbacks are not.** One multi-thread tokio runtime; callbacks use
+  `Handle::block_on`. No lock is held across network I/O, as in `OpenFile`.
+- **No panic may cross into C.** Each callback is wrapped in `catch_unwind` and reports an I/O error.
+- **Failures are typed.** One error enum with the kinds of `LWSException`, and one table each to errno
+  and NTSTATUS.
+
+| Crate | Version now | For | Licence |
+|---|---|---|---|
+| `lws-client` | git, pinned | protocol, token exchange, ES256, `did:key` | MIT |
+| `tokio`, `reqwest` | 1.54, 0.13 | runtime; HTTP (used through `lws-client`) | MIT; MIT or Apache-2.0 |
+| `fuser` | 0.21 | Linux (and macOS) mounts | MIT |
+| `winfsp_wrs` | 0.4 | Windows mounts | MIT |
+| `clap`, `tracing`, `tracing-subscriber` | 4.6, 0.1, 0.3 | command line, logging | MIT (clap also Apache-2.0) |
+| `tempfile`, `windows-sys` | 3.27, 0.101 | spool files; owner-only ACLs | MIT or Apache-2.0 |
+| `oxttl` (Phase 8 only) | 0.2 | Turtle listings; sets the MSRV | MIT or Apache-2.0 |
+| `axum` (tests only) | 0.8 | mock servers | MIT |
+
+## 4. Gaps in `lws-client` for a filesystem
+
+Found by comparing its source with the Java client's.
+
+| # | Gap | Effect on a mount | Fix |
+|---|---|---|---|
+| G1 | Its timeout (30 s by default) covers the whole request, body included. Passing your own `reqwest` client avoids that, but turns off its per-hop redirects | Large transfers are cut off | Phase 1 |
+| G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Phase 1 |
+| G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Phase 1 |
+| G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Phase 1 |
+| G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Phase 1 |
+| G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Phase 1 |
+| G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | P2-3 |
+| G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | P2-4 |
+| G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | P2-4, P7-1 |
+| G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | P4-3 |
+| G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | P7-2 |
+
+---
+
+## 5. Phases
+
+Phases 0 to 7 are the first release. Each ends with something that works, and its **Done when** line is
+the test to pass before going on. Every ported fix keeps its Java test: the names in those test classes
+say what must hold.
+
+### Phase 0: foundations
+
+- [x] **P0-1** Workspace and crates as in section 3; `rustfmt`, `clippy -D warnings`, `cargo-deny` for
+  licences and advisories (`deny.toml`), and the `Cargo.lock`.
+- [ ] **P0-2** CI on Windows and Linux. `winfsp_wrs` reads WinFsp's install path from the registry at
+  *build* time, so the Windows job must install WinFsp before building. *Written
+  (`.github/workflows/ci.yml`), and each of its commands passes here; it runs at the first push.*
+- [x] **P0-3** Delay-load `winfsp-x64.dll` (`build.rs`: `/DELAYLOAD` and `delayimp`, as in the spike),
+  so that a machine without WinFsp gets a clear message rather than a loader error. *Checked in the
+  program's import tables, with and without `build.rs`; not tried on a machine without WinFsp.*
+- [x] **P0-4** Error enum with the errno and NTSTATUS tables (port `LWSException` and
+  `LWSFileSystem.errno`); logging to stderr with `tracing`.
+- [x] **P0-5** Linux spike: the same throwaway filesystem on `fuser`, in WSL. *Results in section 2.*
+
+**Done when** CI is green on both systems and the Linux spike mounts.
+
+### Phase 1: changes in `lws-client`
+
+*A separate repository, shared by ten clients and one API contract (`design/client-api.md`). Agree on the
+changes first, and decide which the other languages should also get.*
+
+- [ ] **P1-1** G1: separate connect and idle-read timeouts, with no limit on the total.
+- [ ] **P1-2** G2: a replayable file body, reopened for each attempt.
+- [ ] **P1-3** G3 and G4: don't replace a token under 10 s old; stop at `insufficient_scope`; try each
+  challenge in order.
+- [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
+- [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link.
+- [ ] **P1-6** Update the pinned commit here.
+
+**Done when** each has a test there that fails without it. Phase 2 does not have to wait for this.
+
+### Phase 2: storage layer, reading
+
+- [ ] **P2-1** `lws-mock`: port `MockLwsServer` with its switches (paging, ignored `Range`, flat URIs,
+  failures, challenges) and its request log, which the tests assert on. Also runnable by hand.
+- [ ] **P2-2** Paths and names. Percent-encode each segment, refuse `.`, `..` and empty ones, and never
+  resolve a path as a relative reference (Java's P0-3: a folder named `x:` escaped the mount). Test
+  names holding `%2e%2e` and `\`, which the `url` crate treats as `..` and `/`.
+- [ ] **P2-3** Requests with retries: 3 attempts, 0.5 s then 1 s, or `Retry-After` up to 10 s. `POST`
+  only on `429`/`503`. Timeouts are not retried.
+- [ ] **P2-4** Listings: our own tolerant JSON reader (port the JSON half of `ContainerListing`),
+  `rel="next"` pages on the storage's origin only, members of other origins dropped.
+- [ ] **P2-5** Navigation through listings, not URI structure: path cache (100,000, LRU), listings kept
+  2 s, one fetch at a time per directory, and a probe of the hierarchical URI if a listing is forbidden.
+- [ ] **P2-6** `stat` from the parent's listing; size from `HEAD`, else from a one-byte range request.
+- [ ] **P2-7** Ranged reads that notice an ignored `Range` and stop; downloads streamed to a file, with
+  free space checked first.
+- [ ] **P2-8** Storage discovery: mount the `StorageRoot` a description names, exactly as written; warn
+  if it names only unknown versions; retry a typed URL with a trailing `/`.
+
+**Done when** the reading tests of `LWSClientTest`, `LWSClientUriTest`, `ContainerListingTest`,
+`LinksTest` and `StorageDescriptionTest` pass (those for older drafts wait for Phase 8).
+
+### Phase 3: first mount (Windows, read-only)
+
+- [ ] **P3-1** VFS core, reading: handles, attribute cache (1.5 s), "no such name" answered from a recent
+  listing (3 s; Explorer probes for `desktop.ini` constantly), expired entries swept.
+- [ ] **P3-2** Port `ReadAhead`: 128 KiB, doubling to 4 MiB while sequential, reset by a seek. Serve very
+  large reads directly.
+- [ ] **P3-3** WinFsp adapter: volume info, security descriptor, open, read, directory listing, with
+  Create and Overwrite defined but refused.
+- [ ] **P3-4** Names on Windows. Show characters Windows forbids (`: * ? " < > | \`) as U+F0xx, as
+  WinFsp's own FUSE layer does, so the two clients show the same names. Leave out names over 255 UTF-16
+  units: `DirInfo::from_str` panics on them. Stay case-sensitive, as the Java mount is.
+- [ ] **P3-5** Minimal command line: `lws-fuse mount <url> [mountpoint]`, anonymous or with a token from a
+  file or `LWS_TOKEN`. Ctrl-C unmounts. Show WinFsp's copyright notice and link, which its licence
+  exception requires in the interface and the docs.
+
+**Done when** Explorer and PowerShell browse a mock storage, and hashing a 3 MB file takes about 7 `GET`s
+(the Java client's figure).
+
+### Phase 4: writing
+
+- [ ] **P4-1** Port `OpenFile`: a spooled copy per open file, shared by its handles; loaded on first
+  modification, not at all after a truncate to zero; uploads send a snapshot, so a change made meanwhile
+  stays pending.
+- [ ] **P4-2** Conditional uploads: `If-Match` on a strong `ETag`; a `HEAD` for the `ETag` when a write's
+  response has none. Keep the server's media type, and guess by extension only for new files.
+- [ ] **P4-3** Create with `POST` and a `Slug` hint. Follow the name the server chose, and don't follow a
+  `Location` on another origin. Without a `Location`, list the parent again to find the resource.
+- [ ] **P4-4** Never lose data. A failed upload stays pending and is copied to `~/.lws/recovery/`; on a
+  conflict the local version goes there and the mount shows the server's. Unmounting uploads what is left.
+- [ ] **P4-5** `mkdir`, delete, `rmdir` (refused if not empty), truncate by path (held back 2 s for the
+  write that usually follows). Deleting an open file must not bring it back on close.
+- [ ] **P4-6** WinFsp: create, write, overwrite, set size, delete, flush. Upload in `Cleanup`, only for
+  handles that wrote. `Cleanup` can't report errors, so P4-4 is the only safety net on Windows.
+
+**Done when** `OpenFileTest` and the writing tests of `LWSFileSystemTest` pass against `core`, and on a
+live mount Notepad, VS Code and PowerShell can save, with one upload per save.
+
+### Phase 5: Linux
+
+- [ ] **P5-1** `fuser` adapter with an inode table: lookup counts and `forget`, inodes that survive a
+  rename and an unlink while open. Use the synchronous `Filesystem` trait and answer from tokio tasks, as
+  in the spike: the async API has only been stable since 0.21.0, released 2026-12-18.
+- [ ] **P5-2** The full set of operations. `flush` can return an upload's error to `close()`, so it must.
+  Refuse `RENAME_EXCHANGE`; honor `RENAME_NOREPLACE`.
+- [ ] **P5-3** Create a missing mount directory; unmount on SIGINT and SIGTERM; explain how to clear a
+  stale mount with `fusermount3 -u`.
+- [ ] **P5-4** Live mount tests in CI, on Linux and Windows, against `lws-mock`.
+
+**Done when** the same live test script passes on both systems. The Java client never had a verified
+Linux mount.
+
+### Phase 6: rename and move
+
+- [ ] **P6-1** Move to another directory under the same name: patch the linkset's `up` link, if the
+  storage's `MoveResource` capability covers it in a version we know. Re-read once on `412`; follow a
+  server that gives the resource a new URI; copy if it refuses the move; `403` is an error.
+- [ ] **P6-2** Other renames: copy, then delete. Guess the media type again only if the old one was
+  evidently guessed.
+- [ ] **P6-3** Directory copies: at most 1000 entries, else `EXDEV`. Delete the original entry by entry,
+  never with `Depth: infinity`, which could remove members the listing didn't show.
+- [ ] **P6-4** Open files follow a rename, and a file replaced by one is never uploaded over it.
+
+**Done when** the move and rename tests of `LWSClientTest` and `LWSFileSystemTest` pass, and Explorer can
+rename a folder.
+
+### Phase 7: authentication and command line
+
+- [ ] **P7-1** Token from a file or `LWS_TOKEN`, sent only to the storage's origin (G9). No option takes a
+  secret on the command line, unlike the Java client's `-Dlws.token`.
+- [ ] **P7-2** `--auth did-key` and `cid`: a new JWT for each exchange (G11). Read the Java client's key
+  files (`~/.lws/did-key.jwk`, `cid.jwk`), so an identity carries over. Never overwrite a key file.
+- [ ] **P7-3** `--auth saml`, and `--auth-server` to accept only one authorization server.
+- [ ] **P7-4** Owner-only files from the moment they exist (port `PrivateFiles`): mode `0600` on Linux, an
+  ACL on Windows; replaced atomically.
+- [ ] **P7-5** OpenID refresh tokens: discovery with the `issuer` check, ID token refresh, rotated tokens
+  saved, and the ID token warnings of `OpenIdAuthProvider`.
+- [ ] **P7-6** Browser login: PKCE, loopback redirect, `state` and `iss` checks, escaped messages, and only
+  `https` (or loopback) URLs opened. Keep refresh tokens in our own file, so the two clients don't spend
+  each other's rotated tokens.
+- [ ] **P7-7** Authentication failures become "permission denied", logged once and not per request.
+- [ ] **P7-8** A table in the docs from each `-Dlws.*` property to its new option.
+
+**Done when** the matching tests in `auth/` pass, and did:key and browser logins work live against
+`lws-server` and the local Keycloak (`D:\lws\SETUP.md`).
+
+### Phase 8: servers of older drafts
+
+- [ ] **P8-1** Turtle listings with in-body paging (`oxttl`); `PUT` creation when `POST` has never worked.
+- [ ] **P8-2** Retry a refused `resource` (`invalid_target`) with the storage; accept the `id-token`
+  spelling; look for authorization server metadata in the other two places Java tries.
+- [ ] **P8-3** Servers without an LWS challenge get the credential directly, including client credentials
+  and DPoP. Never for an origin that has sent an LWS challenge: no downgrades.
+
+**Done when** the remaining Java tests pass, with the mock in its older modes.
+
+### Phase 9: macOS (optional)
+
+- [ ] **P9-1** Build and mount with `fuser`'s FSKit backend; check Finder's `._*` and `.DS_Store` files.
+
+### Phase 10: release
+
+- [ ] **P10-1** Interop with real servers: `lws-server` first (at `c7e94f0`, one draft behind), then any
+  server by other authors. The Java client was never tested against one (its C-10).
+- [ ] **P10-2** Check that the tests guard the fixes: break each of the main ones and see a test fail
+  (`cargo-mutants` could automate this).
+- [ ] **P10-3** Fault tests: server killed during an upload, full disk, token expiring mid-transfer,
+  several programs at once, a 5 GB file.
+- [ ] **P10-4** README and usage guide, adapted from the Java client's `docs/usage.md`.
+- [ ] **P10-5** Release binaries for Windows and Linux, with checksums and a third-party licence list.
+
+---
+
+## 6. After parity: where Rust could do better
+
+Known limits of the Java client, with its TODO's IDs. Not needed for the first release.
+
+- [ ] **Recover after a crash.** Its spool files don't say which file they belong to, so a killed process
+  loses the link. Record path, `ETag` and media type beside each, and offer them at the next mount.
+- [ ] **Clear-then-write saves upload twice** (P2-R18): a short delay after close would merge them, but
+  would also delay errors and visibility.
+- [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
+- [ ] **Two members with the same name** (C-25) show as one.
+- [ ] **Copies lose the linkset's links** (C-24): send them with the creating `POST`.
+- [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
+
+## 7. Risks
+
+- **The drafts change often:** four commits between 14 and 18 December alone. Pinning `lws-client` makes
+  each update deliberate; following one means updating it there, then the pin and the mock here.
+- **`winfsp_wrs` changes slowly** (last release January 2026), and brings in two unmaintained crates:
+  `chrono`, to convert file times, and `registry`, at build time only. Neither has a known vulnerability;
+  `deny.toml` ignores exactly those two notices. Only `adapter/winfsp.rs` uses it, so replacing it stays a
+  contained job.
+- **WinFsp locks the namespace** during create, delete and rename, so one slow request can stall others.
+  Measure in P10-3.
+- **Everything so far, server included, has one author.** Passing our own mocks proves consistency, not
+  conformance; P10-1 matters.
+
+## 8. Out of scope
+
+Notifications, type index and search, access requests and grants, extended attributes, symbolic links,
+file locks, real permissions or ownership, and quotas. `lws-client` covers the first three for
+programs that need them.

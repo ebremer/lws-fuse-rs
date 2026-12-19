@@ -1,0 +1,18 @@
+[package]
+name = "lws-fuse-core"
+description = "A W3C Linked Web Storage (LWS) storage as a filesystem, independent of any FUSE driver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lws-client.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+
+[lints]
+workspace = true
