@@ -1108,7 +1108,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "lws-client"
 version = "0.1.0"
-source = "git+https://github.com/ebremer/lws-client?rev=c84506d10a8e6acc9529aa088d3dc5e9fc713f10#c84506d10a8e6acc9529aa088d3dc5e9fc713f10"
+source = "git+https://github.com/ebremer/lws-client?rev=65fa09f1e136ff8fa4c3b0f25ad287d59aec7f25#65fa09f1e136ff8fa4c3b0f25ad287d59aec7f25"
 dependencies = [
  "base64",
  "bytes",

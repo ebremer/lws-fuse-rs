@@ -114,19 +114,21 @@ async fn many_requests_at_once_get_one_token() {
     assert_eq!(provider.requests().len(), 1);
 }
 
-/// A realm's URL need not tell which others are in it. Then each is refused once.
+/// A realm's URI need not tell which URLs are in it, nor be a URL. Then each is refused once.
 #[tokio::test]
 async fn a_realm_can_have_any_name() {
-    let (server, provider) = protected().await;
-    in_realm(&server, &provider, "https://realms.example/one");
-    let storage = open(&server, access()).await.unwrap();
-    storage.list(&path("/d")).await.unwrap();
-    for times in [2, 1, 1] {
-        let before = server.requests().len();
-        assert_eq!(read(&storage, "/d/f1.txt").await.unwrap(), "content");
-        assert_eq!(server.requests().len() - before, times);
+    for realm in ["https://realms.example/one", "urn:example:realms:one"] {
+        let (server, provider) = protected().await;
+        in_realm(&server, &provider, realm);
+        let storage = open(&server, access()).await.unwrap();
+        storage.list(&path("/d")).await.unwrap();
+        for times in [2, 1, 1] {
+            let before = server.requests().len();
+            assert_eq!(read(&storage, "/d/f1.txt").await.unwrap(), "content");
+            assert_eq!(server.requests().len() - before, times, "{realm}");
+        }
+        assert_eq!(provider.requests().len(), 1, "{realm}");
     }
-    assert_eq!(provider.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -203,11 +205,17 @@ async fn only_the_authorization_server_that_the_user_names_is_used() {
 /// Or one storage could get at another with it.
 #[tokio::test]
 async fn a_token_for_something_else_is_not_sent() {
-    let (server, provider) = protected().await;
-    provider.set(|s| s.realm = Some("https://bank.example/".into()));
-    let refused = open(&server, access()).await;
-    assert_eq!(kind(refused), Some(ErrorKind::Forbidden));
-    assert!(server.tokens().is_empty());
+    for (realm, other) in [
+        ("https://realms.example/", "https://bank.example/"),
+        ("urn:example:realms:one", "urn:example:realms:two"),
+    ] {
+        let (server, provider) = protected().await;
+        in_realm(&server, &provider, realm);
+        provider.set(|s| s.realm = Some(other.into()));
+        let refused = open(&server, access()).await;
+        assert_eq!(kind(refused), Some(ErrorKind::Forbidden), "{realm}");
+        assert!(server.tokens().is_empty(), "{realm}");
+    }
 }
 
 #[tokio::test]

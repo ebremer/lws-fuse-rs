@@ -16,7 +16,7 @@ lws-mock = { path = "crates/lws-mock" }
 private-files = { path = "crates/private-files" }
 
 # The LWS protocol. Pinned to a commit: each move of the pin is a deliberate update (TODO.md, D1).
-lws-client = { version = "0.1.0", git = "https://github.com/ebremer/lws-client", rev = "c84506d10a8e6acc9529aa088d3dc5e9fc713f10" }
+lws-client = { version = "0.1.0", git = "https://github.com/ebremer/lws-client", rev = "65fa09f1e136ff8fa4c3b0f25ad287d59aec7f25" }
 
 base64 = "0.23"
 bytes = "1.10"

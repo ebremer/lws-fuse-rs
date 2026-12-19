@@ -113,7 +113,7 @@ Found by comparing its source with the Java client's.
 | G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
 | G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | Done (P4-3) |
 | G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | Done here (P7-2) |
-| G12 | A token for a realm whose name is no `http(s)` URL, such as a URN, is always taken for one to something else | Such a storage cannot be signed in to | Phase 1: only possible there. Fixed on its branch `fix/rust-urn-realm`, not merged yet |
+| G12 | A token for a realm whose name is no `http(s)` URL, such as a URN, is always taken for one to something else | Such a storage cannot be signed in to | Done (P1-7), as it was only possible there |
 
 ---
 
@@ -154,10 +154,9 @@ came first.*
 - [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
 - [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link. *Not needed here any more:
   solved in P6-1.*
-- [ ] **P1-7** G12: compare the realm with the token's `aud` as text, too. *Done on the branch
-  `fix/rust-urn-realm` of `lws-client` (`65fa09f`), to be reviewed there. Its Go, C#, Java, JavaScript and
-  Python clients have the same fault.*
-- [ ] **P1-6** Update the pinned commit here.
+- [x] **P1-7** G12: compare the realm with the token's `aud` as text, too. *Done for Rust (`65fa09f` in
+  `lws-client`). Its Go, C#, Java, JavaScript and Python clients have the same fault.*
+- [x] **P1-6** Update the pinned commit here. *To `65fa09f`, for P1-7. P1-3 to P1-5 will need it again.*
 
 **Done when** each has a test there that fails without it. Phase 2 does not have to wait for this.
 
