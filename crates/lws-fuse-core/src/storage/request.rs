@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use lws_client::model::{ResourceMetadata, StreamingResource};
 use lws_client::{HttpError, Url};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::Storage;
 use crate::{Error, ErrorKind, Result};
@@ -104,7 +104,7 @@ impl Storage {
         let mut before = sent.load(Ordering::Relaxed);
         loop {
             if let Ok(result) = tokio::time::timeout(self.options.timeout, &mut step).await {
-                return Ok(result?);
+                return Ok(result.inspect_err(|e| self.report_unauthorized(e))?);
             }
             let now = sent.load(Ordering::Relaxed);
             if now == before {
@@ -112,6 +112,18 @@ impl Storage {
                 return Err(Error::new(ErrorKind::Io, message));
             }
             before = now;
+        }
+    }
+
+    /// Tells the user once that the server wants to know who they are, if they have not said.
+    fn report_unauthorized(&self, error: &lws_client::Error) {
+        let refused = matches!(error, lws_client::Error::Unauthorized(_));
+        let wanted = refused && self.authenticator.is_none();
+        if wanted && !self.reported.swap(true, Ordering::Relaxed) {
+            let root = &self.root;
+            warn!(
+                "{root} does not let everybody do everything, and you have not signed in (see --auth)"
+            );
         }
     }
 

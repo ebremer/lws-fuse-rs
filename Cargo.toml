@@ -13,12 +13,15 @@ publish = false
 [workspace.dependencies]
 lws-fuse-core = { path = "crates/lws-fuse-core" }
 lws-mock = { path = "crates/lws-mock" }
+private-files = { path = "crates/private-files" }
 
 # The LWS protocol. Pinned to a commit: each move of the pin is a deliberate update (TODO.md, D1).
 lws-client = { version = "0.1.0", git = "https://github.com/ebremer/lws-client", rev = "c84506d10a8e6acc9529aa088d3dc5e9fc713f10" }
 
+base64 = "0.23"
 bytes = "1.10"
 clap = { version = "4.6", features = ["derive"] }
+form_urlencoded = "1.2"
 fs4 = "1.1"
 fuser = "0.21"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -33,6 +36,7 @@ percent-encoding = "2.3"
 # Only to stream a file as a request body; the requests go through lws-client.
 reqwest = { version = "0.13.5", default-features = false, features = ["stream"] }
 serde_json = "1.0"
+sha2 = "0.11"
 tempfile = "3.27"
 tokio = "1.45"
 tracing = "0.1"

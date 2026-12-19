@@ -9,9 +9,9 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0 and 2 to 6 are done: on Windows and Linux a storage can be mounted, and files can be
-read, changed, renamed and moved. Next are authentication and the command line (Phase 7). CI has not run
-yet (P0-2).
+**Status:** Phases 0 and 2 to 7 are done, which is what the first release is to have: on Windows and Linux a
+storage can be mounted after signing in, and files can be read, changed, renamed and moved. Next are either
+servers of older drafts (Phase 8) or the release (Phase 10). CI has not run yet (P0-2).
 
 ---
 
@@ -67,7 +67,9 @@ D1 has one cost: crates.io refuses crates with git dependencies, so publishing t
 Cargo.toml               workspace: edition 2024, MSRV 1.87, shared lints
 crates/lws-fuse-core/    library, #![forbid(unsafe_code)], no FUSE dependency
 crates/lws-fuse/         binary: command line, the two adapters, signals
+crates/private-files/    files that only the user can read; the Windows part needs `unsafe`
 crates/lws-mock/         test-only mock LWS server and OpenID provider
+docs/                    for users
 ```
 
 Rules that follow from this:
@@ -99,16 +101,17 @@ Found by comparing its source with the Java client's.
 | # | Gap | Effect on a mount | Fix |
 |---|---|---|---|
 | G1 | Its timeout (30 s by default) covers the whole request, body included. Passing your own `reqwest` client avoids that, but turns off its per-hop redirects | Large transfers are cut off | Done here (P2-3): its limit is out of the way, ours is on silence |
-| G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Done here (P4-2): a `HEAD` has the token replaced, then the upload is sent again |
-| G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Phase 1 |
-| G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Phase 1 |
-| G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Phase 1 |
+| G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Done here (P4-2, P7-9): the token is replaced as the refusal says, then the upload is sent again |
+| G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Done here (P7-7). Phase 1 for other users |
+| G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Done here (P7-2). Phase 1 for other users |
+| G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Done here (P7-2). Phase 1 for other users |
 | G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Done here (P6-1): the patch is made here. Phase 1 for other users |
 | G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | Done (P2-3) |
 | G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | Done (P2-4) |
 | G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
 | G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | Done (P4-3) |
-| G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | P7-2 |
+| G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | Done here (P7-2) |
+| G12 | A token for a realm whose name is no `http(s)` URL, such as a URN, is always taken for one to something else | Such a storage cannot be signed in to | Phase 1: only possible there |
 
 ---
 
@@ -149,6 +152,7 @@ came first.*
 - [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
 - [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link. *Not needed here any more:
   solved in P6-1.*
+- [ ] **P1-7** G12: compare the realm with the token's `aud` as text, too.
 - [ ] **P1-6** Update the pinned commit here.
 
 **Done when** each has a test there that fails without it. Phase 2 does not have to wait for this.
@@ -326,21 +330,41 @@ and `clone`. These were commands and not clicks: Explorer was driven through its
 
 - [x] **P7-1** Token from a file or `LWS_TOKEN`, sent only to the storage's origin (G9). No option takes a
   secret on the command line, unlike the Java client's `-Dlws.token`. *Done with P3-5.*
-- [ ] **P7-2** `--auth did-key` and `cid`: a new JWT for each exchange (G11). Read the Java client's key
-  files (`~/.lws/did-key.jwk`, `cid.jwk`), so an identity carries over. Never overwrite a key file.
-- [ ] **P7-3** `--auth saml`, and `--auth-server` to accept only one authorization server.
-- [ ] **P7-4** Owner-only files from the moment they exist (port `PrivateFiles`): mode `0600` on Linux, an
-  ACL on Windows; replaced atomically.
-- [ ] **P7-5** OpenID refresh tokens: discovery with the `issuer` check, ID token refresh, rotated tokens
-  saved, and the ID token warnings of `OpenIdAuthProvider`.
-- [ ] **P7-6** Browser login: PKCE, loopback redirect, `state` and `iss` checks, escaped messages, and only
+- [x] **P7-2** `--auth did-key` and `cid`: a new JWT for each exchange (G11). Read the Java client's key
+  files (`~/.lws/did-key.jwk`, `cid.jwk`), so an identity carries over. Never overwrite a key file. *What
+  `lws-client` lacks (G3 to G5) is in a layer around its token exchange, `auth/access.rs`.*
+- [x] **P7-3** `--auth saml`, and `--auth-server` to accept only one authorization server. *The assertion is
+  read again each time, so that the user can replace it.*
+- [x] **P7-4** Owner-only files from the moment they exist (port `PrivateFiles`): mode `0600` on Linux, an
+  ACL on Windows; replaced atomically. *A crate of its own, as the Windows part needs `unsafe`. On Windows
+  the system and administrators have access, too. The recovery directory uses it as well.*
+- [x] **P7-5** OpenID refresh tokens: discovery with the `issuer` check, ID token refresh, rotated tokens
+  saved, and the ID token warnings of `OpenIdAuthProvider`. *Beyond the Java client: several mounts can share
+  a login, as each waits until the others have saved the new refresh token. If somebody else logs in
+  meanwhile, a mount does not go on as them.*
+- [x] **P7-6** Browser login: PKCE, loopback redirect, `state` and `iss` checks, escaped messages, and only
   `https` (or loopback) URLs opened. Keep refresh tokens in our own file, so the two clients don't spend
-  each other's rotated tokens.
-- [ ] **P7-7** Authentication failures become "permission denied", logged once and not per request.
-- [ ] **P7-8** A table in the docs from each `-Dlws.*` property to its new option.
+  each other's rotated tokens. *`--no-browser` only shows the address. Ctrl-C ends the wait.*
+- [x] **P7-7** Authentication failures become "permission denied", logged once and not per request. *An
+  authorization server that fails is left alone for 10 s. If the storage cannot even be looked at without
+  signing in, and that fails, it is not mounted. An option that would do nothing is an error.*
+- [x] **P7-8** A table in the docs from each `-Dlws.*` property to its new option. *In `docs/signing-in.md`,
+  with how to sign in.*
+- [x] **P7-9** Not planned, found by writing the tests: on a storage that everybody may read, the first upload
+  failed, as nothing had been refused before it, and a streamed body cannot be sent again. Its own refusal
+  now says where to sign in (this replaces the `HEAD` of G2).
 
 **Done when** the matching tests in `auth/` pass, and did:key and browser logins work live against
 `lws-server` and the local Keycloak (`D:\lws\SETUP.md`).
+
+*The tests guard this: of 75 deliberate breakages, 68 were caught at first. The other 7 led
+to better tests, and to the removal of two checks that were made twice.*
+
+*Checked on 2026-12-19 on Windows, against copies of `lws-server` (`b7ae53a`, the drafts of 2026-12-18) and of
+Keycloak 26.6, each with data of its own: with a key, with a login in the browser (whose form a script filled
+in), with the login that was saved, and with `--auth-server`. Files were created, changed, renamed and deleted,
+and looked up on the server. This was the first server other than the mock. SAML and `cid` were only tried
+against the mock.*
 
 ### Phase 8: servers of older drafts
 
@@ -348,7 +372,8 @@ and `clone`. These were commands and not clicks: Explorer was driven through its
 - [ ] **P8-2** Retry a refused `resource` (`invalid_target`) with the storage; accept the `id-token`
   spelling; look for authorization server metadata in the other two places Java tries.
 - [ ] **P8-3** Servers without an LWS challenge get the credential directly, including client credentials
-  and DPoP. Never for an origin that has sent an LWS challenge: no downgrades.
+  and DPoP. Never for an origin that has sent an LWS challenge: no downgrades. *That includes the challenge
+  of the drafts before 19 October 2026, which `lws-client` follows even if the origin has sent a newer one.*
 
 **Done when** the remaining Java tests pass, with the mock in its older modes.
 
@@ -358,8 +383,9 @@ and `clone`. These were commands and not clicks: Explorer was driven through its
 
 ### Phase 10: release
 
-- [ ] **P10-1** Interop with real servers: `lws-server` first (at `c7e94f0`, one draft behind), then any
-  server by other authors. The Java client was never tested against one (its C-10).
+- [ ] **P10-1** Interop with real servers: `lws-server` first, then any server by other authors. The Java
+  client was never tested against one (its C-10). *Begun in Phase 7, see there. Still to do with
+  `lws-server`: the whole range of programs, Linux, moving on the server, and access rules.*
 - [ ] **P10-2** Check that the tests guard the fixes: break each of the main ones and see a test fail
   (`cargo-mutants` could automate this).
 - [ ] **P10-3** Fault tests: server killed during an upload, full disk, token expiring mid-transfer,

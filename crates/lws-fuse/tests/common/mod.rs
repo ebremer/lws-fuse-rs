@@ -86,6 +86,14 @@ pub fn lws_fuse() -> Command {
 
 impl Mounted {
     pub fn new(url: &str, options: &[&OsStr]) -> Self {
+        let mut mounted = Self::starting(url, options);
+        // The directory alone proves nothing: it is there a moment before the files are.
+        mounted.logs("Mounted ");
+        mounted
+    }
+
+    /// Starts to mount a storage, but does not wait for that.
+    pub fn starting(url: &str, options: &[&OsStr]) -> Self {
         #[cfg(unix)]
         let turn = turn::Turn::wait();
         let directory = tempfile::tempdir().unwrap();
@@ -112,7 +120,7 @@ impl Mounted {
                 *shared.lock().unwrap() += &(line + "\n");
             }
         });
-        let mut mounted = Self {
+        Self {
             process,
             log,
             logging: Some(logging),
@@ -120,16 +128,27 @@ impl Mounted {
             directory,
             #[cfg(unix)]
             _turn: turn,
-        };
-        // The directory alone proves nothing: it is there a moment before the files are.
+        }
+    }
+
+    /// Waits until the process has logged this, and returns what it has logged so far.
+    pub fn logs(&mut self, text: &str) -> String {
         let started = Instant::now();
-        while !mounted.log.lock().unwrap().contains("Mounted ") {
-            let ended = mounted.process.try_wait().unwrap();
-            assert!(ended.is_none(), "not mounted");
-            assert!(started.elapsed() < PATIENCE, "not mounted in {PATIENCE:?}");
+        loop {
+            let log = self.log.lock().unwrap().clone();
+            if log.contains(text) {
+                return log;
+            }
+            let ended = self.process.try_wait().unwrap();
+            assert!(ended.is_none(), "ended without {text:?}");
+            assert!(started.elapsed() < PATIENCE, "no {text:?} in {PATIENCE:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
-        mounted
+    }
+
+    /// The file or directory `name` in the home directory of the process.
+    pub fn home(&self, name: &str) -> PathBuf {
+        self.directory.path().join("home").join(name)
     }
 
     /// All that the process has logged, once it has ended.

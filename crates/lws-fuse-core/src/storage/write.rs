@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::BytesMut;
 use futures_util::stream;
-use lws_client::{Body, Error as RequestError, Url};
+use lws_client::auth::{RequestParts, ResponseParts};
+use lws_client::{Body, Error as RequestError, HttpError, Url};
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tracing::{debug, warn};
@@ -122,7 +124,7 @@ impl Storage {
             }
             self.while_sending("PUT", url, &sent, request.send()).await
         };
-        let replaced = self.with_retries(|| self.with_valid_token(url, put)).await;
+        let replaced = self.with_retries(|| self.with_valid_token(put)).await;
         // After a failure too: the file may have been replaced, by this or by someone else.
         self.tree.forget_listing_of(path);
         let replaced = replaced.map_err(|e| match e.kind() {
@@ -171,7 +173,7 @@ impl Storage {
             let answer = request.slug(name).send();
             self.while_sending("POST", container, &sent, answer).await
         };
-        let post = || self.with_valid_token(container, post);
+        let post = || self.with_valid_token(post);
         let created = self.retrying(Twice::Harmful, post).await;
         // After a failure too: if only the answer was lost, the resource exists now.
         self.tree.forget(path);
@@ -303,28 +305,52 @@ impl Storage {
         Ok(())
     }
 
-    /// Makes a request with a streamed body, and once more if its token was refused and there is
-    /// another. With a body it can send again, `lws-client` does that itself.
-    async fn with_valid_token<T, F, A>(&self, url: &Url, mut attempt: F) -> Result<T>
+    /// Makes a request with a streamed body, and once more if it was refused for want of a token, or of
+    /// another one, and there is one. With a body that it can send again, `lws-client` does that itself.
+    async fn with_valid_token<T, F, A>(&self, mut attempt: F) -> Result<T>
     where
         F: FnMut() -> A,
         A: Future<Output = Result<T>>,
     {
-        match attempt().await {
-            Err(e) if self.authenticated && is_unauthorized(&e) => {
-                // This one is refused too, and then sent again with a new token, which is kept.
-                match self.head(url).await {
-                    Ok(_) => attempt().await,
-                    Err(_) => Err(e),
-                }
-            }
-            result => result,
+        let error = match attempt().await {
+            Err(e) => e,
+            made => return made,
+        };
+        let refused = match error.request() {
+            Some(RequestError::Unauthorized(refused)) => refused,
+            _ => return Err(error),
+        };
+        if self.sign_in_for(refused).await? {
+            return attempt().await;
         }
+        Err(error)
     }
-}
 
-fn is_unauthorized(error: &Error) -> bool {
-    matches!(error.request(), Some(RequestError::Unauthorized(_)))
+    /// Does what the refusal of a request says, to get a token for the next attempt.
+    async fn sign_in_for(&self, refused: &HttpError) -> Result<bool> {
+        let Some(authenticator) = &self.authenticator else {
+            return Ok(false);
+        };
+        let mut request = RequestParts {
+            method: refused.method.clone(),
+            url: refused.url.clone(),
+            headers: HeaderMap::new(),
+        };
+        let response = ResponseParts {
+            status: refused.status,
+            url: refused.url.clone(),
+            headers: refused.headers.clone(),
+        };
+        // As it was when it was refused.
+        authenticator.authorize(&mut request).await?;
+        if !authenticator.handle_challenge(&request, &response).await? {
+            return Ok(false);
+        }
+        // It keeps the token that it gives out here, and the next attempt gets the same.
+        request.headers.remove(AUTHORIZATION);
+        authenticator.authorize_retry(&mut request).await?;
+        Ok(true)
+    }
 }
 
 fn exists(path: &StoragePath) -> Error {

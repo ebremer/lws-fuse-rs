@@ -11,8 +11,8 @@
 //!   JSON Patch of its `up` link does that;
 //! - `/storage` is the storage description, whose `StorageRoot` is `/alice/`.
 //!
-//! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. Authorization comes
-//! with `P7` of `TODO.md`.
+//! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. With
+//! [`Settings::protected`] it wants access tokens, such as those of a [`MockProvider`].
 //!
 //! Containment is kept apart from the URIs, as in LWS: see [`MockServer::add`].
 
@@ -20,6 +20,8 @@
 
 mod answer;
 mod moving;
+mod protection;
+mod provider;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,6 +35,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
+
+pub use protection::Protection;
+pub use provider::{ALICE, CLIENT, MockProvider, ProviderSettings, claims, token};
 
 /// The path of the storage's root container.
 pub const ROOT: &str = "/alice/";
@@ -72,6 +77,9 @@ pub struct Settings {
     pub content_length_on_head: bool,
     /// Refuse with `401` what does not carry this bearer token. Only the description is public.
     pub required_token: Option<String>,
+    /// Refuse what does not carry a token of an authorization server that this names, and say where to
+    /// get one.
+    pub protected: Option<Protection>,
     /// Wait this long before each answer.
     pub delay: Duration,
     /// Send bodies in pieces of 4 bytes, this long apart.
@@ -141,6 +149,7 @@ impl Default for Settings {
             claimed_length: None,
             content_length_on_head: true,
             required_token: None,
+            protected: None,
             delay: Duration::ZERO,
             trickle: None,
             description_root: None,
@@ -209,6 +218,8 @@ struct State {
     /// For the coming requests, the last of them first; `None` to answer one.
     failures: Vec<Option<Failure>>,
     requests: Vec<String>,
+    /// The access tokens that requests came with, in the order in which they did.
+    tokens: Vec<String>,
     versions: u64,
     /// The paths of the resources created over HTTP.
     created: Vec<String>,
@@ -427,6 +438,11 @@ impl MockServer {
     /// The most requests that were answered at the same time.
     pub fn most_at_once(&self) -> usize {
         self.state().most_at_once
+    }
+
+    /// The access tokens that requests came with, each once, in the order in which they did.
+    pub fn tokens(&self) -> Vec<String> {
+        self.state().tokens.clone()
     }
 
     /// How many requests were exactly this, such as `GET /alice/`.

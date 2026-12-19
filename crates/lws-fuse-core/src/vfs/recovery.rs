@@ -1,6 +1,6 @@
 //! Saving on this computer what the server did not take.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,7 +18,7 @@ const INCOMPLETE: &str = ".part";
 /// name tells the time (in UTC) and the path. It only gets that once it is complete, so that a part of it
 /// is not mistaken for all if this program is ended meanwhile.
 pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::Result<PathBuf> {
-    create_private(directory)?;
+    private_files::create_dir_all(directory)?;
     let now = SystemTime::now();
     let whole_seconds = httpdate::fmt_http_date(now);
     let now = httpdate::parse_http_date(&whole_seconds).unwrap_or(now);
@@ -31,7 +31,7 @@ pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::
         };
         let copy = directory.join(&name);
         let part = directory.join(name + INCOMPLETE);
-        match private().open(&part) {
+        match private_files::create_new(&part) {
             // Nobody else can complete a copy with this name now.
             Ok(file) if !copy.exists() => break (copy, part, file),
             Ok(file) => {
@@ -63,24 +63,6 @@ fn flat(path: &StoragePath) -> String {
         start += 1;
     }
     path[start..].replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "_")
-}
-
-/// Creates a file for this user only. (On Windows it has the access rules of its directory, which is in
-/// the user's own.)
-fn private() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-}
-
-fn create_private(directory: &Path) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory)
 }
 
 #[cfg(test)]

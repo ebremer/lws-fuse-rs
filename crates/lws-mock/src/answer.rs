@@ -229,6 +229,9 @@ impl State {
                 return Answer::status(401).header(WWW_AUTHENTICATE, "Bearer");
             }
         }
+        if let Some(refused) = self.check_access(request, &origin) {
+            return refused;
+        }
         let chunked = request.headers.contains_key(TRANSFER_ENCODING);
         if chunked && self.settings.length_required {
             return Answer::status(411);

@@ -1,19 +1,18 @@
 //! Mounts a W3C Linked Web Storage (LWS) storage as a local drive.
 
 mod adapter;
-mod token;
+mod secret;
+mod sign_in;
 
 use std::error::Error;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use lws_client::Url;
-use lws_client::auth::{Authenticator, BearerTokenAuthenticator};
 use lws_fuse_core::storage::{self, Storage};
 use lws_fuse_core::vfs::{self, Vfs};
+use sign_in::{Environment, SignIn};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -41,10 +40,8 @@ struct Mount {
     /// elsewhere, a directory, which is created if it is missing
     #[arg(default_value = adapter::DEFAULT_MOUNT_POINT)]
     mount_point: String,
-    /// A file with an access token for the storage. Without it, the token is taken from the
-    /// environment variable LWS_TOKEN, if that is set
-    #[arg(long, value_name = "FILE")]
-    token_file: Option<PathBuf>,
+    #[command(flatten)]
+    sign_in: SignIn,
 }
 
 fn main() -> ExitCode {
@@ -65,16 +62,18 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     // From here on, so that a Ctrl-C while mounting is not lost.
-    let stopped = runtime.block_on(async { stop_signals() })?;
+    let mut stopped = Box::pin(runtime.block_on(async { stop_signals() })?);
 
-    let token = token::find(
-        options.token_file.as_deref(),
-        std::env::var("LWS_TOKEN").ok(),
-    )?;
-    let authenticator = token.map(|token| for_origin(&options.url, token));
-    let accessed = storage::Options::default();
-    let storage = Storage::open(options.url.clone(), authenticator, accessed);
-    let storage = runtime.block_on(storage)?;
+    let opened = runtime.block_on(async {
+        tokio::select! {
+            () = &mut stopped => None, // while the user was to log in, say
+            opened = open(options) => Some(opened),
+        }
+    });
+    let Some(storage) = opened.transpose()? else {
+        info!("Stopped before anything was mounted");
+        return Ok(());
+    };
     let root = storage.root().clone();
     let kept = vfs::Options::default();
     let recovery = kept.recovery.clone();
@@ -109,13 +108,13 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Sends `token` along with every request to the origin of `url`, and to no other.
-fn for_origin(url: &Url, token: String) -> Arc<dyn Authenticator> {
-    let mut origin = url.clone();
-    origin.set_path("/");
-    origin.set_query(None);
-    origin.set_fragment(None);
-    Arc::new(BearerTokenAuthenticator::new(token).with_realm(origin))
+/// Signs the user in, and finds the storage.
+async fn open(options: &Mount) -> Result<Storage, Box<dyn Error>> {
+    let sign_in = &options.sign_in;
+    let authenticator = sign_in.authenticator(&options.url, Environment::new());
+    let authenticator = authenticator.await?;
+    let accessed = storage::Options::default();
+    Ok(Storage::open(options.url.clone(), authenticator, accessed).await?)
 }
 
 /// Ends when the user wants to stop: at Ctrl-C or Ctrl-Break, or when the window is closed or Windows
@@ -165,34 +164,5 @@ fn init_logging() {
         log.init();
     } else {
         log.with_ansi(false).init();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use lws_client::auth::RequestParts;
-
-    #[tokio::test]
-    async fn a_token_is_sent_to_the_storages_origin_only() {
-        let url = |u| Url::parse(u).unwrap();
-        let storage = url("https://storage.example/alice/?x=1#y");
-        let authenticator = for_origin(&storage, "a-token".into());
-        for (target, sent) in [
-            ("https://storage.example/alice/a.txt", true),
-            ("https://storage.example/elsewhere", true),
-            ("https://storage.example:444/alice/", false),
-            ("http://storage.example/alice/", false),
-            ("https://evil.example/alice/", false),
-        ] {
-            let mut request = RequestParts {
-                method: Default::default(),
-                url: url(target),
-                headers: Default::default(),
-            };
-            authenticator.authorize(&mut request).await.unwrap();
-            let carries = request.headers.contains_key("authorization");
-            assert_eq!(carries, sent, "{target}");
-        }
     }
 }

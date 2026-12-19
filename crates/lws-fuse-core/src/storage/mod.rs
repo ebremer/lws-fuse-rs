@@ -13,10 +13,11 @@ mod request;
 mod write;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use lws_client::auth::{Authenticator, same_origin};
-use lws_client::{Client, Url};
+use lws_client::{Client, Error as RequestError, Url};
 use tokio::sync::OnceCell;
 
 use crate::{Error, ErrorKind, Result};
@@ -87,8 +88,10 @@ impl Attributes {
 /// A mounted storage, or a container in one.
 pub struct Storage {
     client: Client,
-    /// Whether requests carry credentials.
-    authenticated: bool,
+    /// Adds credentials to the requests. `client` has it, too.
+    authenticator: Option<Arc<dyn Authenticator>>,
+    /// It was reported that the server wants some, if they carry none.
+    reported: AtomicBool,
     /// The root of the mount, exactly as the server or the user named it.
     root: Url,
     options: Options,
@@ -102,8 +105,9 @@ impl Storage {
     /// else the container at `url` itself.
     ///
     /// # Errors
-    /// If nothing is there, or if the description names no usable root. After another failure, the
-    /// server being unreachable for one, the container at `url` is assumed, with a warning.
+    /// If nothing is there, if the user cannot be signed in, or if the description names no usable root.
+    /// After another failure, the server being unreachable for one, the container at `url` is assumed,
+    /// with a warning.
     pub async fn open(
         url: Url,
         authenticator: Option<Arc<dyn Authenticator>>,
@@ -113,6 +117,10 @@ impl Storage {
         match storage.find_root().await {
             Ok(root) => storage.root = root,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Invalid) => {
+                return Err(e);
+            }
+            // Nothing could be done with the storage, and the user is still there to see why.
+            Err(e) if matches!(e.request(), Some(RequestError::Authentication { .. })) => {
                 return Err(e);
             }
             Err(e) => tracing::warn!(
@@ -141,13 +149,13 @@ impl Storage {
         let mut client = Client::builder()
             .user_agent(concat!("lws-fuse/", env!("CARGO_PKG_VERSION")))
             .timeout(NO_LIMIT);
-        let authenticated = authenticator.is_some();
-        if let Some(authenticator) = authenticator {
-            client = client.authenticator_arc(authenticator);
+        if let Some(authenticator) = &authenticator {
+            client = client.authenticator_arc(authenticator.clone());
         }
         Ok(Self {
             client: client.build()?,
-            authenticated,
+            authenticator,
+            reported: AtomicBool::new(false),
             root,
             options,
             tree: navigation::Tree::default(),
