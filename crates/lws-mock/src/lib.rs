@@ -63,6 +63,8 @@ pub struct Settings {
     pub claimed_length: Option<u64>,
     /// Send `Content-Length` on answers to `HEAD`, which HTTP lets a server leave out.
     pub content_length_on_head: bool,
+    /// Refuse with `401` what does not carry this bearer token. Only the description is public.
+    pub required_token: Option<String>,
     /// Wait this long before each answer.
     pub delay: Duration,
     /// Send bodies in pieces of 4 bytes, this long apart.
@@ -89,6 +91,7 @@ impl Default for Settings {
             range_shift: 0,
             claimed_length: None,
             content_length_on_head: true,
+            required_token: None,
             delay: Duration::ZERO,
             trickle: None,
             description_root: None,
@@ -132,7 +135,8 @@ struct State {
     /// By raw path, as in the URI.
     resources: BTreeMap<String, Resource>,
     listings: BTreeMap<String, String>,
-    failures: Vec<Failure>,
+    /// For the coming requests, the last of them first; `None` to answer one.
+    failures: Vec<Option<Failure>>,
     requests: Vec<String>,
     versions: u64,
 }
@@ -263,7 +267,14 @@ impl MockServer {
 
     /// Makes the next `times` requests fail.
     pub fn fail_next(&self, times: usize, failure: Failure) {
-        self.state().failures = vec![failure; times];
+        self.state().failures = vec![Some(failure); times];
+    }
+
+    /// Answers the next `answered` requests, and makes the one after them fail.
+    pub fn fail_after(&self, answered: usize, failure: Failure) {
+        let mut failures = vec![Some(failure)];
+        failures.resize(answered + 1, None);
+        self.state().failures = failures;
     }
 
     /// Every request so far, such as `GET /alice/?page=1`.

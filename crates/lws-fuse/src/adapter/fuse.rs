@@ -1,7 +1,32 @@
 //! Linux and macOS, through FUSE.
 
+use std::error::Error;
+
 use fuser::Errno;
 use lws_fuse_core::ErrorKind;
+use lws_fuse_core::vfs::Vfs;
+use tokio::runtime::Handle;
+
+/// Where a storage is mounted if the user does not say.
+pub const DEFAULT_MOUNT_POINT: &str = "/tmp/lws";
+
+/// What the licences of the system's driver want to have said.
+pub const NOTICE: &str = "";
+
+/// A mounted filesystem.
+pub enum Mount {}
+
+impl Mount {
+    /// Unmounts it.
+    pub fn unmount(self) {
+        match self {}
+    }
+}
+
+/// Mounts `vfs` at `mount_point`.
+pub fn mount(_vfs: Vfs, _runtime: Handle, _mount_point: &str) -> Result<Mount, Box<dyn Error>> {
+    Err("mounting on this system is not implemented yet; see Phase 5 in TODO.md".into())
+}
 
 /// The errno that programs see for a failure.
 #[cfg_attr(not(test), expect(dead_code, reason = "for the adapter, P5-1"))]

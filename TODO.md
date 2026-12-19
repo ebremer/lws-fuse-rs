@@ -9,8 +9,8 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0 and 2 are written and pass their checks on Windows and Linux: a storage can be
-read, but not yet mounted (Phase 3 is next). CI has not run yet (P0-2).
+**Status:** Phases 0, 2 and 3 are done: on Windows a storage can be mounted and read. Writing (Phase 4)
+is next. CI has not run yet (P0-2).
 
 ---
 
@@ -105,7 +105,7 @@ Found by comparing its source with the Java client's.
 | G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Phase 1 |
 | G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | Done (P2-3) |
 | G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | Done (P2-4) |
-| G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Pages done (P2-4); the token is P7-1 |
+| G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
 | G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | P4-3 |
 | G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | P7-2 |
 
@@ -182,16 +182,22 @@ the `MoveResource` capability for Phase 6).
 
 ### Phase 3: first mount (Windows, read-only)
 
-- [ ] **P3-1** VFS core, reading: handles, attribute cache (1.5 s), "no such name" answered from a recent
-  listing (3 s; Explorer probes for `desktop.ini` constantly), expired entries swept.
-- [ ] **P3-2** Port `ReadAhead`: 128 KiB, doubling to 4 MiB while sequential, reset by a seek. Serve very
+- [x] **P3-1** VFS core, reading: handles, attribute cache (1.5 s), "no such name" answered from a recent
+  listing (2 s; Explorer probes for `desktop.ini` constantly), expired entries swept. *Unlike in the Java
+  client, a directory is listed at most once a second: PowerShell and `robocopy` had a small one fetched
+  13 times within seconds.*
+- [x] **P3-2** Port `ReadAhead`: 128 KiB, doubling to 4 MiB while sequential, reset by a seek. Serve very
   large reads directly.
-- [ ] **P3-3** WinFsp adapter: volume info, security descriptor, open, read, directory listing, with
-  Create and Overwrite defined but refused.
-- [ ] **P3-4** Names on Windows. Show characters Windows forbids (`: * ? " < > | \`) as U+F0xx, as
+- [x] **P3-3** WinFsp adapter: volume info, security descriptor, open, read, directory listing, with
+  Create and Overwrite defined but refused. *Only the mounting user, the system and administrators have
+  access, or others on the computer could use this user's credentials. They may only read: WinFsp reports
+  a read-only volume as such, but does not enforce it. Phase 4 has to widen that (`security.rs`).*
+- [x] **P3-4** Names on Windows. Show characters Windows forbids (`: * ? " < > | \`) as U+F0xx, as
   WinFsp's own FUSE layer does, so the two clients show the same names. Leave out names over 255 UTF-16
-  units: `DirInfo::from_str` panics on them. Stay case-sensitive, as the Java mount is.
-- [ ] **P3-5** Minimal command line: `lws-fuse mount <url> [mountpoint]`, anonymous or with a token from a
+  units: `DirInfo::from_str` panics on them. Stay case-sensitive, as the Java mount is. *A test compares the
+  mapping with WinFsp's own function. A `.` or space at the end of a name is mapped too, since programs
+  could not open the file otherwise.*
+- [x] **P3-5** Minimal command line: `lws-fuse mount <url> [mountpoint]`, anonymous or with a token from a
   file or `LWS_TOKEN`. Ctrl-C unmounts. Show WinFsp's copyright notice and link, which its licence
   exception requires in the interface and the docs.
 
@@ -226,7 +232,8 @@ live mount Notepad, VS Code and PowerShell can save, with one upload per save.
   Refuse `RENAME_EXCHANGE`; honor `RENAME_NOREPLACE`.
 - [ ] **P5-3** Create a missing mount directory; unmount on SIGINT and SIGTERM; explain how to clear a
   stale mount with `fusermount3 -u`.
-- [ ] **P5-4** Live mount tests in CI, on Linux and Windows, against `lws-mock`.
+- [ ] **P5-4** Live mount tests in CI, on Linux and Windows, against `lws-mock`. *Windows has them
+  (`crates/lws-fuse/tests/mount.rs`).*
 
 **Done when** the same live test script passes on both systems. The Java client never had a verified
 Linux mount.
@@ -247,8 +254,8 @@ rename a folder.
 
 ### Phase 7: authentication and command line
 
-- [ ] **P7-1** Token from a file or `LWS_TOKEN`, sent only to the storage's origin (G9). No option takes a
-  secret on the command line, unlike the Java client's `-Dlws.token`.
+- [x] **P7-1** Token from a file or `LWS_TOKEN`, sent only to the storage's origin (G9). No option takes a
+  secret on the command line, unlike the Java client's `-Dlws.token`. *Done with P3-5.*
 - [ ] **P7-2** `--auth did-key` and `cid`: a new JWT for each exchange (G11). Read the Java client's key
   files (`~/.lws/did-key.jwk`, `cid.jwk`), so an identity carries over. Never overwrite a key file.
 - [ ] **P7-3** `--auth saml`, and `--auth-server` to accept only one authorization server.

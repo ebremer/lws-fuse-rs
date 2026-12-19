@@ -1,18 +1,104 @@
 //! Windows, through WinFsp.
 
-use std::fmt;
+mod filesystem;
+mod names;
+mod security;
 
+use std::error::Error;
+use std::path::Path;
+use std::{fmt, io};
+
+use lws_client::Url;
 use lws_fuse_core::ErrorKind;
+use lws_fuse_core::vfs::Vfs;
+use tokio::runtime::Handle;
 use winfsp_wrs::{
-    InitError, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DEVICE_BUSY, STATUS_DIRECTORY_NOT_EMPTY,
-    STATUS_DISK_FULL, STATUS_FILE_INVALID, STATUS_FILE_TOO_LARGE, STATUS_INVALID_PARAMETER,
-    STATUS_IO_DEVICE_ERROR, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
+    InitError, NTSTATUS, Params, RtlNtStatusToDosError, STATUS_ACCESS_DENIED, STATUS_DEVICE_BUSY,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_INVALID, STATUS_FILE_TOO_LARGE,
+    STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_NOT_SUPPORTED,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, U16CString,
+    U16String, u16cstr,
 };
+
+/// Where a storage is mounted if the user does not say.
+pub const DEFAULT_MOUNT_POINT: &str = "L:";
+
+/// WinFsp's licence lets software under other free licences use it on the condition that their user
+/// interface and documentation say this.
+pub const NOTICE: &str = "Uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n\
+                          https://github.com/winfsp/winfsp";
+
+/// A mounted filesystem.
+pub struct Mount(winfsp_wrs::FileSystem);
+
+impl Mount {
+    /// Unmounts it, once the operations under way are done.
+    pub fn unmount(self) {
+        self.0.stop();
+    }
+}
+
+/// Mounts `vfs` at `mount_point`: a drive letter that is free, or a directory that does not exist yet.
+/// Its work is done on `runtime`, which must outlive the mount.
+pub fn mount(vfs: Vfs, runtime: Handle, mount_point: &str) -> Result<Mount, Box<dyn Error>> {
+    // Not within the log message, which is only put together if it is logged.
+    let version = load_driver()?;
+    tracing::debug!("Found WinFsp {version}");
+    let point = U16CString::from_str(normalized(mount_point)?)?;
+    let filesystem = filesystem::FileSystem {
+        label: label(vfs.storage().root()),
+        security: security::private()?,
+        vfs,
+        runtime,
+    };
+    let mut params = Params::default();
+    params
+        .volume_params
+        .set_case_sensitive_search(true) // as URLs are
+        .set_case_preserved_names(true)
+        .set_unicode_on_disk(true)
+        .set_read_only_volume(true)
+        .set_pass_query_directory_filename(true)
+        .set_sector_size(4096)
+        .set_sectors_per_allocation_unit(1)
+        .set_max_component_length(255);
+    let _ = params.volume_params.set_file_system_name(u16cstr!("LWS"));
+    match winfsp_wrs::FileSystem::start(params, Some(&point), filesystem) {
+        Ok(mounted) => Ok(Mount(mounted)),
+        Err(status) => {
+            // SAFETY: a pure conversion of one integer.
+            let error = unsafe { RtlNtStatusToDosError(status) };
+            let error = io::Error::from_raw_os_error(error as i32);
+            let message = format!(
+                "cannot mount at {mount_point}: {error} It has to be a drive letter that is free, \
+                 or a directory that does not exist yet, in one that does."
+            );
+            Err(message.into())
+        }
+    }
+}
+
+/// A mount point as WinFsp wants it: `L:` for `l:\`, and other paths in full.
+fn normalized(mount_point: &str) -> io::Result<String> {
+    let drive = mount_point.trim_end_matches(['\\', '/']);
+    if let [letter, b':'] = drive.as_bytes() {
+        if letter.is_ascii_alphabetic() {
+            return Ok(drive.to_ascii_uppercase());
+        }
+    }
+    let path = std::path::absolute(Path::new(drive))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// What to call the drive: the host of the storage, as far as a volume label goes.
+fn label(root: &Url) -> U16String {
+    let host: Vec<u16> = root.host_str().unwrap_or("LWS").encode_utf16().collect();
+    U16String::from_vec(&host[..host.len().min(32)])
+}
 
 /// Why WinFsp cannot be used.
 #[derive(Debug)]
-pub enum DriverError {
+enum DriverError {
     /// It is not installed.
     Missing,
     /// It is installed, but its DLL, at this path, could not be loaded.
@@ -42,7 +128,7 @@ impl fmt::Display for DriverError {
     }
 }
 
-impl std::error::Error for DriverError {}
+impl Error for DriverError {}
 
 impl From<InitError> for DriverError {
     fn from(e: InitError) -> Self {
@@ -56,7 +142,7 @@ impl From<InitError> for DriverError {
 /// Loads WinFsp, whose version is returned, such as `2.1`. Nothing else of WinFsp may be called
 /// before this has succeeded: its DLL is delay-loaded (see `build.rs`), and calling into a DLL that
 /// cannot be found ends the process.
-pub fn load_driver() -> Result<String, DriverError> {
+fn load_driver() -> Result<String, DriverError> {
     winfsp_wrs::init()?;
     let mut version = 0;
     // SAFETY: the DLL has just been loaded, and the function only writes the version to the pointer,
@@ -69,8 +155,7 @@ pub fn load_driver() -> Result<String, DriverError> {
 }
 
 /// The NTSTATUS that programs see for a failure, through the Win32 error Windows turns it into.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the adapter, P3-3"))]
-pub fn ntstatus(kind: ErrorKind) -> NTSTATUS {
+fn ntstatus(kind: ErrorKind) -> NTSTATUS {
     match kind {
         ErrorKind::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
         ErrorKind::Forbidden => STATUS_ACCESS_DENIED,
@@ -91,8 +176,6 @@ pub fn ntstatus(kind: ErrorKind) -> NTSTATUS {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
-    use winfsp_wrs::{RtlNtStatusToDosError, U16CString};
 
     /// What a program sees once Windows has turned the NTSTATUS into a Win32 error.
     fn seen(kind: ErrorKind) -> io::Error {
@@ -126,6 +209,27 @@ mod tests {
         ] {
             assert_eq!(seen(kind).raw_os_error(), Some(win32), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn mount_points_may_be_written_in_several_ways() {
+        for drive in ["L:", "l:", r"L:\", "L:/"] {
+            assert_eq!(normalized(drive).unwrap(), "L:", "{drive}");
+        }
+        assert_eq!(normalized(r"C:\mnt\lws\").unwrap(), r"C:\mnt\lws");
+        let relative = normalized("lws").unwrap();
+        assert!(Path::new(&relative).is_absolute(), "{relative}");
+    }
+
+    #[test]
+    fn a_drive_is_called_after_its_host() {
+        let label = |url| label(&Url::parse(url).unwrap()).to_string_lossy();
+        assert_eq!(
+            label("https://storage.example:8443/alice/"),
+            "storage.example"
+        );
+        let long = "a-very-long-name-for-a-host.storage.example";
+        assert_eq!(label(&format!("https://{long}/")), long[..32]);
     }
 
     #[test]

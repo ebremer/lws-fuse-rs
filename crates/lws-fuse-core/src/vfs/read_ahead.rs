@@ -1,0 +1,195 @@
+//! Reading ahead in one open file.
+//!
+//! Programs read in small pieces, of 4 KiB when hashing a file, and each would cost a request. So at
+//! least [`FIRST_WINDOW`] is fetched and kept, and the reads that follow are served from it. While
+//! they go on in sequence, the window doubles with each fetch, up to [`LAST_WINDOW`]. A read
+//! elsewhere starts again with the first.
+
+use std::future::Future;
+
+use crate::Result;
+use crate::storage::RangeRead;
+
+const FIRST_WINDOW: usize = 128 * 1024;
+const LAST_WINDOW: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) struct ReadAhead {
+    /// The bytes last fetched, which begin at `start`.
+    block: Vec<u8>,
+    start: u64,
+    /// The file ends with the block.
+    at_end: bool,
+    /// Where the next read begins, if it goes on in sequence.
+    next: u64,
+    window: usize,
+}
+
+impl Default for ReadAhead {
+    fn default() -> Self {
+        Self {
+            block: Vec::new(),
+            start: 0,
+            at_end: false,
+            next: 0,
+            window: FIRST_WINDOW,
+        }
+    }
+}
+
+impl ReadAhead {
+    /// Reads up to `length` bytes from `offset`, with `fetch` if the block does not hold them.
+    pub(super) async fn read<F, A>(
+        &mut self,
+        offset: u64,
+        length: usize,
+        fetch: F,
+    ) -> Result<RangeRead>
+    where
+        F: FnOnce(u64, usize) -> A,
+        A: Future<Output = Result<RangeRead>>,
+    {
+        let end = offset.saturating_add(length as u64);
+        let held = self.start + self.block.len() as u64;
+        if offset < self.start || (end > held && !self.at_end) {
+            if offset != self.next {
+                self.window = FIRST_WINDOW;
+            } else if !self.block.is_empty() {
+                self.window = (self.window * 2).min(LAST_WINDOW);
+            }
+            let wanted = length.max(self.window);
+            let mut read = fetch(offset, wanted).await?;
+            if read.range_ignored {
+                read.data.truncate(length);
+                return Ok(read);
+            }
+            self.at_end = read.data.len() < wanted;
+            self.block = read.data;
+            self.start = offset;
+        }
+        self.next = end;
+        let from = usize::try_from(offset - self.start).unwrap_or(usize::MAX);
+        let from = from.min(self.block.len());
+        let to = from.saturating_add(length).min(self.block.len());
+        Ok(RangeRead {
+            data: self.block[from..to].to_vec(),
+            range_ignored: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const SIZE: usize = 3 * 1024 * 1024;
+
+    /// A file on a server, and the ranges fetched of it.
+    struct Server {
+        file: Vec<u8>,
+        fetches: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl Server {
+        fn with(size: usize) -> Self {
+            Self {
+                file: (0..size).map(|i| (i * 31 % 251) as u8).collect(),
+                fetches: RefCell::default(),
+            }
+        }
+
+        async fn read(&self, ahead: &mut ReadAhead, offset: usize, length: usize) -> Vec<u8> {
+            let fetch = |from: u64, length: usize| async move {
+                self.fetches.borrow_mut().push((from, length));
+                let from = (from as usize).min(self.file.len());
+                let to = (from + length).min(self.file.len());
+                Ok(RangeRead {
+                    data: self.file[from..to].to_vec(),
+                    range_ignored: false,
+                })
+            };
+            let read = ahead.read(offset as u64, length, fetch).await.unwrap();
+            read.data
+        }
+    }
+
+    #[tokio::test]
+    async fn small_reads_in_sequence_need_few_fetches() {
+        let server = Server::with(SIZE);
+        let mut ahead = ReadAhead::default();
+        let mut all = Vec::new();
+        for offset in (0..SIZE).step_by(4096) {
+            all.extend(server.read(&mut ahead, offset, 4096).await);
+        }
+        assert!(all == server.file);
+        let kib: Vec<_> = server.fetches.take().iter().map(|f| f.1 / 1024).collect();
+        assert_eq!(kib, [128, 256, 512, 1024, 2048]);
+    }
+
+    #[tokio::test]
+    async fn the_window_stops_growing() {
+        let server = Server::with(4 * LAST_WINDOW);
+        let mut ahead = ReadAhead::default();
+        for offset in (0..server.file.len()).step_by(FIRST_WINDOW) {
+            server.read(&mut ahead, offset, FIRST_WINDOW).await;
+        }
+        let largest = server.fetches.take().iter().map(|f| f.1).max();
+        assert_eq!(largest, Some(LAST_WINDOW));
+    }
+
+    #[tokio::test]
+    async fn a_read_elsewhere_starts_again_with_the_first_window() {
+        let server = Server::with(SIZE);
+        let mut ahead = ReadAhead::default();
+        server.read(&mut ahead, 0, FIRST_WINDOW).await;
+        server.read(&mut ahead, FIRST_WINDOW, 4096).await; // in sequence
+        server.read(&mut ahead, 2_000_000, 4096).await; // elsewhere
+        let got = server.read(&mut ahead, 2_004_096, 4096).await; // in the block now
+        assert!(got == server.file[2_004_096..2_008_192]);
+        server.read(&mut ahead, 1_000, 10).await; // back, before the block
+        let fetches = [
+            (0, FIRST_WINDOW),
+            (FIRST_WINDOW as u64, 2 * FIRST_WINDOW),
+            (2_000_000, FIRST_WINDOW),
+            (1_000, FIRST_WINDOW),
+        ];
+        assert_eq!(server.fetches.take(), fetches);
+    }
+
+    #[tokio::test]
+    async fn a_large_read_is_fetched_at_once() {
+        let server = Server::with(8 * 1024 * 1024);
+        let mut ahead = ReadAhead::default();
+        let got = server.read(&mut ahead, 0, 6 * 1024 * 1024).await;
+        assert_eq!(got.len(), 6 * 1024 * 1024);
+        assert_eq!(server.fetches.take().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_file_is_known() {
+        let server = Server::with(10_000);
+        let mut ahead = ReadAhead::default();
+        for (offset, length) in [(0, 4096), (8192, 10_000 - 8192), (10_000, 0), (99_999, 0)] {
+            let got = server.read(&mut ahead, offset, 4096).await;
+            assert_eq!(got.len(), length, "from {offset}");
+        }
+        assert_eq!(server.fetches.take().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_ignored_range_is_passed_on_and_not_kept() {
+        let mut ahead = ReadAhead::default();
+        for _ in 0..2 {
+            let fetch = |_, _| async {
+                Ok(RangeRead {
+                    data: vec![1, 2, 3, 4, 5, 6],
+                    range_ignored: true,
+                })
+            };
+            let read = ahead.read(0, 4, fetch).await.unwrap();
+            assert!(read.range_ignored, "fetched again");
+            assert_eq!(read.data, [1, 2, 3, 4]);
+        }
+    }
+}

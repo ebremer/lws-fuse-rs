@@ -114,7 +114,7 @@ impl Storage {
     /// The listing of the directory at `path`, at most `max_age` old.
     ///
     /// (Boxed, because finding a directory's URL takes the listing of the one above it.)
-    fn listing<'a>(
+    pub(crate) fn listing<'a>(
         &'a self,
         path: &'a StoragePath,
         max_age: Duration,

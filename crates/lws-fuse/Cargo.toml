@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 lws-fuse-core.workspace = true
 clap.workspace = true
+lws-client.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -18,8 +20,16 @@ tracing-subscriber.workspace = true
 fuser.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 winfsp_wrs.workspace = true
 winfsp_wrs_sys.workspace = true
+
+[dev-dependencies]
+lws-mock.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [lints]
 workspace = true

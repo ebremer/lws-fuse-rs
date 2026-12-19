@@ -21,6 +21,7 @@ bytes = "1.10"
 clap = { version = "4.6", features = ["derive"] }
 fs4 = "1.1"
 fuser = "0.21"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1.3"
 http-body-util = { version = "0.1.5", features = ["channel"] }
 httpdate = "1.0"
@@ -33,6 +34,7 @@ tempfile = "3.27"
 tokio = "1.45"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = "0.101"
 winfsp_wrs = "0.4.1"
 winfsp_wrs_sys = "0.4.1"
 

@@ -11,18 +11,19 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 fs4.workspace = true
+futures-util.workspace = true
 httpdate.workspace = true
 lru.workspace = true
 lws-client.workspace = true
 percent-encoding.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 http.workspace = true
 lws-mock.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

@@ -11,8 +11,8 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName, LAST_MODIFIED,
-    LINK, RANGE, RETRY_AFTER,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName,
+    LAST_MODIFIED, LINK, RANGE, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use percent_encoding::percent_decode_str;
@@ -73,7 +73,7 @@ pub async fn answer(
             println!("{line}");
         }
         state.requests.push(line);
-        let failure = state.failures.pop();
+        let failure = state.failures.pop().flatten();
         let answer = match &failure {
             Some(Failure::Status(status)) => Answer::status(*status),
             Some(Failure::RetryAfter(status, after)) => {
@@ -153,6 +153,12 @@ impl State {
         let origin = format!("http://{address}");
         if path == "/storage" {
             return self.description(&origin);
+        }
+        if let Some(token) = &self.settings.required_token {
+            let presented = request.headers().get(AUTHORIZATION);
+            if presented.is_none_or(|p| *p != format!("Bearer {token}")) {
+                return Answer::status(401).header(WWW_AUTHENTICATE, "Bearer");
+            }
         }
         let Some(resource) = self.resources.get(path) else {
             return Answer::status(404);

@@ -10,6 +10,7 @@
 mod error;
 mod path;
 pub mod storage;
+pub mod vfs;
 
 pub use error::{Error, ErrorKind, Result};
 pub use path::StoragePath;
