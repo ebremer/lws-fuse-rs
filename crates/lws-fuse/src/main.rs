@@ -37,7 +37,8 @@ enum Command {
 struct Mount {
     /// The URL of the storage's description, or of a container in it
     url: Url,
-    /// Where to mount it: on Windows, a free drive letter or a directory that does not exist yet
+    /// Where to mount it: on Windows, a free drive letter or a directory that does not exist yet;
+    /// elsewhere, a directory, which is created if it is missing
     #[arg(default_value = adapter::DEFAULT_MOUNT_POINT)]
     mount_point: String,
     /// A file with an access token for the storage. Without it, the token is taken from the
@@ -84,8 +85,12 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
         "Mounted {root} at {}; press Ctrl-C to unmount",
         options.mount_point
     );
-    runtime.block_on(stopped);
-    info!("Unmounting {}", options.mount_point);
+    runtime.block_on(async {
+        tokio::select! {
+            () = stopped => info!("Unmounting {}", options.mount_point),
+            () = mounted.ended() => info!("{} was unmounted", options.mount_point),
+        }
+    });
     // Unmounting waits for the uploads under way, and then the rest is uploaded. That can take longer
     // than the user wants to wait, or than Windows does when it is shut down.
     let again = runtime.block_on(async { stop_signals() })?;
@@ -100,6 +105,7 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
     runtime.block_on(vfs.save_changes());
     mounted.unmount();
     runtime.block_on(vfs.shut_down());
+    vfs.discard_copies();
     Ok(())
 }
 
@@ -145,9 +151,13 @@ fn stop_signals() -> io::Result<impl Future<Output = ()>> {
 
 /// Logs to stderr, at `info` unless `RUST_LOG` says otherwise, and in color only on a terminal.
 fn init_logging() {
-    let filter = EnvFilter::builder()
+    let mut filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();
+    if std::env::var_os("RUST_LOG").is_none() {
+        // It warns of every operation of the kernel that is not implemented.
+        filter = filter.add_directive("fuser=error".parse().expect("a valid directive"));
+    }
     let log = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr);

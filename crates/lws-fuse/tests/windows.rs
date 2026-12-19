@@ -1,0 +1,246 @@
+//! A real mount on Windows, as Windows and its programs use it.
+
+#![cfg(windows)]
+
+mod common;
+
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
+
+use common::Mounted;
+use lws_mock::MockServer;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+};
+
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+const DELETE: u32 = 0x0001_0000;
+
+/// Runs a PowerShell script, which finds the mount point in `$at`.
+fn powershell(mounted: &Mounted, script: &str) -> String {
+    let script = format!("$ErrorActionPreference = 'Stop'; $at = $env:AT; {script}");
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .env("AT", &mounted.at)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_programs_save_files_with_one_upload_each() {
+    let server = MockServer::start().await;
+    let mounted = Mounted::new(&server.root(), &[]);
+    powershell(
+        &mounted,
+        "Set-Content $at/a.txt 'one'; Add-Content $at/a.txt 'two'; Set-Content $at/a.txt 'three'; \
+         'redirected' | Out-File -Encoding ascii $at/b.txt; \
+         cmd /c \"echo by cmd> $at\\c.txt\"; \
+         cmd /c \"copy /y $at\\c.txt $at\\d.txt\" | Out-Null; \
+         [IO.File]::WriteAllText(\"$at/e.txt\", \"a longer text`r`n\"); \
+         [IO.File]::WriteAllText(\"$at/e.txt\", \"short`r`n\"); \
+         New-Item -ItemType Directory $at/sub | Out-Null; \
+         Copy-Item $at/a.txt $at/sub/",
+    );
+    for (name, content, uploads) in [
+        ("a.txt", "three", 3),
+        ("b.txt", "redirected", 1),
+        ("c.txt", "by cmd", 1),
+        ("d.txt", "by cmd", 1),
+        ("e.txt", "short", 2),
+        ("sub/a.txt", "three", 1),
+    ] {
+        let url = format!("/alice/{name}");
+        let text = server.text(&url).unwrap_or_default();
+        assert_eq!(text, format!("{content}\r\n"), "{name}");
+        assert_eq!(server.uploads(&url), uploads, "{name}");
+    }
+}
+
+/// The system writes such changes, and not the program.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_changed_in_memory_is_uploaded_when_the_file_is_closed() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/mapped.txt", "in the file");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let shown = powershell(
+        &mounted,
+        "$file = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile(\"$at/mapped.txt\"); \
+         $view = $file.CreateViewAccessor(0, 11); \
+         $view.Write(0, [byte][char]'I'); $view.Write(7, [byte][char]'F'); \
+         $view.Dispose(); $file.Dispose(); Get-Content $at/mapped.txt",
+    );
+    assert_eq!(shown, "In the File");
+    let text = server.text("/alice/mapped.txt");
+    assert_eq!(text.as_deref(), Some("In the File"), "without waiting");
+    assert_eq!(server.uploads("/alice/mapped.txt"), 1);
+}
+
+/// Programs reserve space for a file before they write it, which does not make it longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn space_can_be_reserved_and_dates_set_without_changing_a_file() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "content");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let path = mounted.path("a.txt");
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    let reserve = |size: i64| {
+        let info = FILE_ALLOCATION_INFO {
+            AllocationSize: size,
+        };
+        // SAFETY: the handle is open, and the pointer is to a structure of the kind and size stated.
+        let reserved = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileAllocationInfo,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        };
+        assert_ne!(reserved, 0, "{}", std::io::Error::last_os_error());
+        file.metadata().unwrap().len()
+    };
+    let modified = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    assert_eq!(reserve(1 << 20), 7);
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+    assert_eq!(server.count_method("PUT"), 0);
+    assert_eq!(reserve(0), 0, "what has no space left is cut off");
+    file.write_all(b"new").unwrap();
+    drop(file);
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("new"));
+}
+
+/// A temporary file is never uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_can_be_deleted_by_closing_it() {
+    let server = MockServer::start().await;
+    let mounted = Mounted::new(&server.root(), &[]);
+    let path = mounted.path("temporary");
+    let mut temporary = OpenOptions::new()
+        .access_mode(0x4000_0000 | DELETE) // GENERIC_WRITE
+        .create_new(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)
+        .unwrap();
+    temporary.write_all(b"x").unwrap();
+    drop(temporary);
+    assert!(!path.exists());
+    assert!(!server.requests().iter().any(|r| r.starts_with("POST")));
+}
+
+/// Renaming comes with Phase 6. Until then, programs that can are to copy the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_file_is_copied_by_programs_that_can() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/old.txt", "content");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let refused = std::fs::rename(mounted.path("old.txt"), mounted.path("new.txt"));
+    let message = refused.as_ref().unwrap_err().to_string();
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        ErrorKind::CrossesDevices,
+        "{message}"
+    );
+    powershell(
+        &mounted,
+        "[IO.File]::Move(\"$at\\old.txt\", \"$at\\new.txt\")",
+    );
+    assert_eq!(server.text("/alice/new.txt").as_deref(), Some("content"));
+    assert!(!server.exists("/alice/old.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_server_does_not_delete_stays() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/doc.txt", "old");
+    let mut mounted = Mounted::new(&server.root(), &[]);
+    server.set(|s| s.delete_status = Some(403));
+    let file = mounted.path("doc.txt");
+    let _ = std::fs::remove_file(&file); // Windows has no way to say that this failed
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+    let log = mounted.stop();
+    assert!(log.contains("/doc.txt was to be deleted"), "{log}");
+}
+
+/// WinFsp passes no file then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_drive_can_be_flushed() {
+    let server = MockServer::start().await;
+    let mounted = Mounted::new(&server.root(), &[]);
+    let mut file = std::fs::File::create(mounted.path("open.txt")).unwrap();
+    file.write_all(b"unsaved").unwrap();
+    let root = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&mounted.at)
+        .unwrap();
+    root.sync_all().unwrap();
+    assert_eq!(server.text("/alice/open.txt").as_deref(), Some("unsaved"));
+    drop(file);
+    assert_eq!(server.uploads("/alice/open.txt"), 1);
+}
+
+/// Others must not read the storage with this user's credentials, nor may it look as if they could.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_user_the_system_and_administrators_have_access() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/hello.txt", "Hello");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let file = mounted.path("hello.txt");
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-Acl -LiteralPath $env:FILE).Sddl",
+        ])
+        .env("FILE", file)
+        .output()
+        .unwrap();
+    let rules = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (owner, access) = rules.trim().split_once("D:").expect("access rules");
+    let me = owner.strip_prefix("O:").and_then(|o| o.split_once("G:"));
+    let me = me.expect("an owner").0;
+    let mut who: Vec<_> = access
+        .split(')')
+        .filter_map(|rule| rule.rsplit_once(';').map(|(_, who)| who))
+        .collect();
+    who.sort();
+    let mut expected = ["BA", "SY", me];
+    expected.sort();
+    assert_eq!(who, expected, "{rules}");
+}
+
+/// Where the listing leaves out the sizes, it would take a request for each file in the directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn looking_for_one_name_does_not_look_at_the_others() {
+    let server = MockServer::start().await;
+    server.set(|s| s.minimal_listing = true);
+    for i in 0..20 {
+        server.put_file(&format!("/alice/f{i}.txt"), "x");
+    }
+    let mounted = Mounted::new(&server.root(), &[]);
+    let dir = |name: &str| {
+        let path = mounted.path(name);
+        let out = Command::new("cmd")
+            .args(["/c", "dir", "/b"])
+            .arg(path)
+            .output();
+        String::from_utf8_lossy(&out.unwrap().stdout)
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(dir("f7.txt"), "f7.txt");
+    assert_eq!(dir("nope.txt"), "");
+    let requests = server.requests();
+    let looked_at = requests.iter().filter(|r| r.starts_with("HEAD /alice/f"));
+    assert_eq!(looked_at.count(), 1, "{requests:?}");
+}

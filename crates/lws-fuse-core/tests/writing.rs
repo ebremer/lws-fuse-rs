@@ -428,6 +428,7 @@ async fn a_new_file_is_not_sent_again_after_a_lost_connection() {
 #[tokio::test]
 async fn a_new_file_is_sent_again_if_the_server_could_not_be_reached() {
     let server = MockServer::start().await;
+    server.set(|s| s.close_connections = true); // or the file could be sent on an old one
     let patient = Options {
         attempts: 20,
         ..options()
@@ -435,7 +436,7 @@ async fn a_new_file_is_sent_again_if_the_server_could_not_be_reached() {
     let client = Client::with(&server, None, patient);
     client.names("/").await;
     let address: SocketAddr = server.origin()["http://".len()..].parse().unwrap();
-    drop(server);
+    server.stop().await;
     // Windows itself tries to connect for some 2 s before it reports that nobody answers.
     let down = Duration::from_millis(if cfg!(windows) { 2500 } else { 50 });
     let restarted = async {

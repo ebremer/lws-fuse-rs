@@ -33,6 +33,11 @@ pub const NOTICE: &str = "Uses WinFsp - Windows File System Proxy, Copyright (C)
 pub struct Mount(winfsp_wrs::FileSystem);
 
 impl Mount {
+    /// Waits until somebody else has unmounted it, which is not possible on Windows.
+    pub async fn ended(&self) {
+        std::future::pending().await
+    }
+
     /// Unmounts it, once the operations under way are done.
     pub fn unmount(self) {
         self.0.stop();

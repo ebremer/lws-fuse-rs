@@ -46,6 +46,8 @@ pub struct Info {
     /// When it was last modified. If the server does not say, when the storage was mounted: programs
     /// make more of that than of 1970.
     pub modified: SystemTime,
+    /// This is how the file is here. Once it is uploaded, the server has its own date for it, say.
+    pub local: bool,
 }
 
 /// A file or directory in a directory.
@@ -173,6 +175,7 @@ impl Vfs {
             directory,
             size,
             modified: modified.unwrap_or(self.mounted),
+            local: false,
         }
     }
 

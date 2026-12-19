@@ -100,6 +100,8 @@ pub struct Settings {
     pub length_required: bool,
     /// Wait this long after each piece of a request's body.
     pub read_pause: Duration,
+    /// Close each new connection after its first answer.
+    pub close_connections: bool,
     /// Print each request to stdout.
     pub verbose: bool,
 }
@@ -134,6 +136,7 @@ impl Default for Settings {
             delete_members_too: false,
             length_required: false,
             read_pause: Duration::ZERO,
+            close_connections: false,
             verbose: false,
         }
     }
@@ -212,6 +215,7 @@ impl MockServer {
             let mut connections = JoinSet::new(); // dropped, and so ended, with this task
             while let Ok((stream, _)) = listener.accept().await {
                 let state = shared.clone();
+                let keep_alive = !lock(&state).settings.close_connections;
                 connections.spawn(async move {
                     let service = service_fn(move |request| {
                         let state = state.clone();
@@ -219,6 +223,7 @@ impl MockServer {
                     });
                     // An error here is a client that went away, or a failure the test asked for.
                     let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(keep_alive)
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
                 });
@@ -377,6 +382,12 @@ impl MockServer {
 
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// Stops the server. After this, nothing accepts connections at its address.
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
     }
 
     /// Serves until the process ends.

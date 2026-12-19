@@ -9,8 +9,8 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0, 2, 3 and 4 are done: on Windows a storage can be mounted, read and changed, all but
-renaming (Phase 6). Linux (Phase 5) is next. CI has not run yet (P0-2).
+**Status:** Phases 0 and 2 to 5 are done: on Windows and Linux a storage can be mounted, read and changed,
+all but renaming, which is next (Phase 6). CI has not run yet (P0-2).
 
 ---
 
@@ -85,7 +85,7 @@ Rules that follow from this:
 | `fuser` | 0.21 | Linux (and macOS) mounts | MIT |
 | `winfsp_wrs` | 0.4 | Windows mounts | MIT |
 | `clap`, `tracing`, `tracing-subscriber` | 4.6, 0.1, 0.3 | command line, logging | MIT (clap also Apache-2.0) |
-| `tempfile`, `windows-sys` | 3.27, 0.101 | spool files; owner-only ACLs | MIT or Apache-2.0 |
+| `tempfile`, `windows-sys`, `libc` | 3.27, 0.101, 0.2 | spool files; owner-only ACLs; flags and users | MIT or Apache-2.0 |
 | `oxttl` (Phase 8 only) | 0.2 | Turtle listings; sets the MSRV | MIT or Apache-2.0 |
 | `serde_json`, `percent-encoding`, `httpdate`, `bytes` | 1.0, 2.3, 1.0, 1.12 | listings, names, `Retry-After`, bodies | MIT (all but `bytes` also Apache-2.0) |
 | `lru`, `fs4` | 0.19, 1.1 | the path cache; free disk space | MIT (`fs4` also Apache-2.0) |
@@ -242,7 +242,7 @@ the `MoveResource` capability for Phase 6).
 **Done when** `OpenFileTest` and the writing tests of `LWSFileSystemTest` pass against `core`, and on a
 live mount Notepad, VS Code and PowerShell can save, with one upload per save.
 
-*The tests guard this: of 70 deliberate breakages, 62 were caught at first, and all but one after the
+*The tests guard this: of 69 deliberate breakages, 60 were caught at first, and all but one after the
 missing tests were added. The last one showed a WinFsp setting to be useless, which is gone.*
 
 *Checked on 2026-12-19 on `L:`, one upload per save: VS Code 1.106 itself, PowerShell, `cmd`, `robocopy`
@@ -251,18 +251,39 @@ not the program. The tests about renaming wait for Phase 6, and those about olde
 
 ### Phase 5: Linux
 
-- [ ] **P5-1** `fuser` adapter with an inode table: lookup counts and `forget`, inodes that survive a
+- [x] **P5-1** `fuser` adapter with an inode table: lookup counts and `forget`, inodes that survive a
   rename and an unlink while open. Use the synchronous `Filesystem` trait and answer from tokio tasks, as
-  in the spike: the async API has only been stable since 0.21.0, released 2026-12-18.
-- [ ] **P5-2** The full set of operations. `flush` can return an upload's error to `close()`, so it must.
-  Refuse `RENAME_EXCHANGE`; honor `RENAME_NOREPLACE`.
-- [ ] **P5-3** Create a missing mount directory; unmount on SIGINT and SIGTERM; explain how to clear a
-  stale mount with `fusermount3 -u`.
-- [ ] **P5-4** Live mount tests in CI, on Linux and Windows, against `lws-mock`. *Windows has them
-  (`crates/lws-fuse/tests/mount.rs`).*
+  in the spike: the async API has only been stable since 0.21.0, released 2026-12-18. *A file's number
+  follows from its path, so it is the same the next time, which some programs rely on. A rename moves the
+  numbers with Phase 6.*
+- [x] **P5-2** The full set of operations. `flush` can return an upload's error to `close()`, so it must.
+  Refuse `RENAME_EXCHANGE`; honor `RENAME_NOREPLACE`. *`rename` itself comes with Phase 6; until then it is
+  refused with `EXDEV`, so that `mv` copies. Extended attributes, links, locks across computers and devices
+  are left out (section 8).*
+- [x] **P5-3** Create a missing mount directory; unmount on SIGINT and SIGTERM; explain how to clear a
+  stale mount with `fusermount3 -u`. *A directory that was created is removed again. The program also ends
+  when someone else unmounts it. One that is not empty is refused.*
+- [x] **P5-4** Live mount tests in CI, on Linux and Windows, against `lws-mock`. *What holds on both systems
+  is in `crates/lws-fuse/tests/mount.rs`, the rest in `windows.rs` and `linux.rs`. CI itself still waits
+  for P0-2.*
+- [x] **P5-5** Not planned, found by the live tests: on Linux a program passes its open files on to those it
+  starts, and each of them closes them.
+  - *Closing a file waits for an upload that another close has started, and reports whether it succeeded.*
+  - *After three uploads in this way, those that follow are spaced out, from 1 s to 1 min: a log written by
+    300 commands is uploaded 4 times, not 300. The last close uploads the rest.*
+  - *What is uploaded is the file as it was when it was closed, not what the next program has begun to
+    write.*
 
 **Done when** the same live test script passes on both systems. The Java client never had a verified
 Linux mount.
+
+*The tests guard this, too: of 33 deliberate breakages of the Linux adapter, 27 were caught at first. The
+others led to better tests, and to the removal of two pieces of code that were not needed.*
+
+*Checked on 2026-12-19 in WSL (Ubuntu 24.04, kernel 6.18) as an ordinary user: the shell, `cp`, `mv`, `rm`,
+`tar`, `rsync`, `vim` and Python, with one upload per save. `git` and `sed -i` need `rename`. Not tried: a
+desktop's file manager, and a kernel older than that. If programs still use a file when it is unmounted,
+that takes 5 s, a limit within `fuser`.*
 
 ### Phase 6: rename and move
 

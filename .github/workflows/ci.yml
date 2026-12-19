@@ -26,6 +26,10 @@ jobs:
       - name: Install WinFsp
         if: runner.os == 'Windows'
         run: choco install winfsp -y --no-progress
+      # The tests mount a storage, as an ordinary user.
+      - name: Install FUSE
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy fuse3
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

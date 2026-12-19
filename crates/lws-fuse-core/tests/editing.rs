@@ -301,6 +301,39 @@ async fn a_change_during_an_upload_is_uploaded_next() {
     assert_eq!(server.uploads("/alice/f.txt"), 2);
 }
 
+/// What a program has not finished writing yet is not for others to see.
+#[tokio::test]
+async fn closing_a_file_does_not_upload_what_the_next_program_writes() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let first = Arc::new(vfs.create(path("/f.txt")).await.unwrap());
+    vfs.write(&first, "whole").await;
+    server.set(|s| s.delay = Duration::from_millis(300));
+    let task = |work: &'static str| {
+        let (vfs, first) = (vfs.vfs.clone(), first.clone());
+        tokio::spawn(async move {
+            match work {
+                "save" => vfs.sync(&first).await,
+                _ => vfs.close(&first).await,
+            }
+        })
+    };
+    let saving = task("save");
+    requested(&server, "POST /alice/").await;
+    let closing = task("close"); // which has to wait for that
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = vfs.open(path("/f.txt"));
+    vfs.write(&second, " and a ha").await;
+    saving.await.unwrap().unwrap();
+    closing.await.unwrap().unwrap();
+    assert_eq!(server.text("/alice/f.txt").as_deref(), Some("whole"));
+    vfs.write(&second, "lf").await;
+    vfs.close(&second).await.unwrap();
+    let text = server.text("/alice/f.txt");
+    assert_eq!(text.as_deref(), Some("whole and a half"));
+    assert_eq!(server.uploads("/alice/f.txt"), 2);
+}
+
 /// Writes to a file mapped into memory can come after the program has closed it.
 #[tokio::test]
 async fn what_is_written_after_the_file_was_closed_is_uploaded_too() {
@@ -352,6 +385,67 @@ async fn a_file_cleared_before_it_is_written_is_uploaded_once() {
     tokio::time::sleep(MOMENT * 2).await;
     assert_eq!(server.uploads("/alice/t.txt"), 1);
     assert_eq!(server.count("GET /alice/t.txt"), 0);
+}
+
+/// A shell opens a file, makes a copy of the handle for the command, and closes the first. Linux reports
+/// that, but the file is still open, and the command can take its time.
+#[tokio::test]
+async fn an_empty_file_waits_for_who_has_it_open() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let file = vfs.create(path("/f.txt")).await.unwrap();
+    vfs.flush(&file).await.unwrap();
+    tokio::time::sleep(MOMENT * 3).await;
+    assert_eq!(server.count_method("POST"), 0);
+    vfs.write(&file, "x").await;
+    vfs.flush(&file).await.unwrap();
+    vfs.close(&file).await.unwrap();
+    assert_eq!(server.uploads("/alice/f.txt"), 1);
+}
+
+/// On Linux several programs can share a handle, and each closes it.
+#[tokio::test]
+async fn whoever_closes_a_file_learns_whether_it_was_uploaded() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let file = Arc::new(vfs.create(path("/f.txt")).await.unwrap());
+    vfs.write(&file, "x").await;
+    server.set(|s| {
+        s.delay = Duration::from_millis(200);
+        s.write_status = Some(403);
+    });
+    let other = tokio::spawn({
+        let (vfs, file) = (vfs.vfs.clone(), file.clone());
+        async move { vfs.flush(&file).await }
+    });
+    requested(&server, "POST /alice/").await;
+    // While that is under way, it cannot be known.
+    let flushed = vfs.flush(&file).await;
+    assert_eq!(kind(flushed), Some(ErrorKind::Forbidden));
+    assert_eq!(kind(other.await.unwrap()), Some(ErrorKind::Forbidden));
+    server.set(|s| s.write_status = None);
+    vfs.flush(&file).await.unwrap();
+    assert_eq!(server.text("/alice/f.txt").as_deref(), Some("x"));
+    vfs.close(&file).await.unwrap();
+}
+
+/// As the log of a build, which each command writes to, and closes when it ends.
+#[tokio::test]
+async fn a_file_that_is_closed_all_the_time_is_not_uploaded_each_time() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let file = vfs.create(path("/build.log")).await.unwrap();
+    let mut log = String::new();
+    for i in 0..200 {
+        let line = format!("command {i}\n");
+        vfs.write(&file, &line).await;
+        vfs.flush(&file).await.unwrap();
+        log += &line;
+    }
+    let uploads = server.uploads("/alice/build.log");
+    assert!(uploads <= 4, "{uploads}");
+    vfs.close(&file).await.unwrap();
+    assert!(server.text("/alice/build.log").unwrap() == log);
 }
 
 #[tokio::test]
@@ -749,8 +843,12 @@ async fn changes_are_saved_only_once() {
     vfs.write(&file, "a").await;
     tokio::join!(vfs.save_changes(), vfs.save_changes());
     assert_eq!(vfs.saved(), ["a"]);
+    vfs.sync(&file).await.unwrap();
+    assert!(
+        vfs.saved().is_empty(),
+        "uploaded, though the file is still open"
+    );
     vfs.close(&file).await.unwrap();
-    assert!(vfs.saved().is_empty());
 }
 
 /// The system may end the program before a slow upload does.

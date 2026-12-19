@@ -76,7 +76,7 @@ struct Copy {
     length: u64,
 }
 
-/// Changes to upload.
+/// Changes to upload, and the file as it was then.
 pub(super) struct Pending {
     pub path: StoragePath,
     pub file: Arc<NamedTempFile>,
@@ -191,6 +191,17 @@ impl State {
             media_type: self.media_type.clone(),
             expected: self.expected.clone(),
             changes: self.changes,
+        })
+    }
+
+    /// What is still to be uploaded of what was `pending` before, as another upload may have ended since.
+    pub fn still_pending(&self, pending: Pending) -> Option<Pending> {
+        let needed = self.is_changed() && pending.changes > self.uploaded;
+        needed.then(|| Pending {
+            path: self.path.clone(),
+            media_type: self.media_type.clone(),
+            expected: self.expected.clone(),
+            ..pending
         })
     }
 

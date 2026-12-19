@@ -76,7 +76,7 @@ impl StoragePath {
     }
 
     /// Whether `other` is this path or below it.
-    pub(crate) fn contains(&self, other: &Self) -> bool {
+    pub fn contains(&self, other: &Self) -> bool {
         self.is_root()
             || other
                 .0

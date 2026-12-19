@@ -4,9 +4,9 @@
 //! another attempt, and saved in a local file, in case that one comes to nothing as well.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,6 +20,10 @@ use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// The longest wait before another attempt to upload a file.
 const LAST_RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
+/// How often a handle can be flushed before that is made to wait.
+const FLUSHES: u32 = 3;
+/// The longest that it is made to wait.
+const LAST_FLUSH_PAUSE: Duration = Duration::from_secs(60);
 /// How many files to upload at once when the filesystem is shut down.
 const UPLOADS_AT_ONCE: usize = 8;
 
@@ -30,6 +34,8 @@ pub struct File {
     /// Something was changed through this handle.
     changed: AtomicBool,
     closed: AtomicBool,
+    /// How often changes were uploaded by a flush, and when last.
+    flushed: Mutex<(u32, Instant)>,
 }
 
 impl File {
@@ -39,7 +45,24 @@ impl File {
             ahead: AsyncMutex::default(),
             changed: AtomicBool::new(changed),
             closed: AtomicBool::new(false),
+            flushed: Mutex::new((0, Instant::now())),
         }
+    }
+
+    /// Whether to upload changes with this flush. On Linux every program that a program starts inherits
+    /// its open files, and flushes them when it ends. The log of a build would be uploaded a thousand
+    /// times, so that is done less and less often. Closing the handle uploads the rest.
+    fn is_flush_due(&self) -> bool {
+        let mut flushed = self.flushed.lock().unwrap_or_else(|e| e.into_inner());
+        let (times, last) = *flushed;
+        if let Some(more) = times.checked_sub(FLUSHES) {
+            let pause = Duration::from_secs(2u64.saturating_pow(more));
+            if last.elapsed() < pause.min(LAST_FLUSH_PAUSE) {
+                return false;
+            }
+        }
+        *flushed = (times + 1, Instant::now());
+        true
     }
 
     /// Where the file is now. The server can give a new file another name than it was created with.
@@ -94,7 +117,11 @@ impl Vfs {
     /// What is known about a file from its local copy, if there is one.
     pub(super) fn local_info(&self, open: &OpenFile) -> Option<Info> {
         let state = open.state();
-        Some(self.info_of(false, state.length()?, state.modified))
+        let info = self.info_of(false, state.length()?, state.modified);
+        Some(Info {
+            local: true,
+            ..info
+        })
     }
 
     /// Reads up to `length` bytes from `offset`: all of them, unless the file ends before.
@@ -189,18 +216,22 @@ impl Vfs {
 
     /// Uploads what was changed through this handle, as far as it has not been.
     ///
-    /// Only that a file is now empty can wait: it is uploaded a moment later, unless it is written to
-    /// before, as many programs do to save a file. So that is one upload, and if it fails, the server
-    /// is not left with an empty file.
+    /// Only that a file is now empty can wait until it is closed, and a moment longer. Many programs
+    /// clear a file, or create it, and write to it only then. So that is one upload, and if it fails,
+    /// the server is not left with an empty file.
     pub async fn flush(&self, file: &File) -> Result<()> {
-        if !file.changed.swap(false, Ordering::Relaxed) {
+        if !file.changed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if file.open.state().is_cleared() {
-            self.upload_later(&file.open, self.options.empty_delay);
-            return Ok(());
+        // Those that another flush is uploading just now are still pending, so this waits for it.
+        let pending = {
+            let state = file.open.state();
+            state.pending().filter(|_| !state.is_cleared())
+        };
+        if pending.is_some() && file.is_flush_due() {
+            return self.upload_pending(&file.open, pending).await;
         }
-        self.upload(&file.open).await
+        Ok(())
     }
 
     /// Uploads all changes to a file at once, whoever made them.
@@ -217,38 +248,43 @@ impl Vfs {
         result
     }
 
-    /// Closes a handle. The changes made through it are uploaded, as by [`flush`](Self::flush), and
-    /// with the last handle all that are left.
+    /// Closes a handle. The changes made through it are uploaded, and with the last handle all that are
+    /// left. An empty file is uploaded a moment later, unless somebody writes to it before.
     ///
     /// If that fails, the changes are kept and saved, and the failure has been logged. A handle can be
     /// closed again if it was written to after the first time.
     pub async fn close(&self, file: &File) -> Result<()> {
         let open = &file.open;
-        let others = {
+        let (last, pending) = {
             let _files = self.files();
             if !file.closed.swap(true, Ordering::Relaxed) {
                 open.handles.fetch_sub(1, Ordering::Relaxed);
             }
-            open.handles.load(Ordering::Relaxed)
+            // As it is now: the next program may open it and write to it before this is uploaded.
+            let last = open.handles.load(Ordering::Relaxed) == 0;
+            (last, open.state().pending())
         };
-        if others > 0 {
-            let flushed = self.flush(file).await;
-            return flushed.inspect_err(|e| warn!("Cannot upload {} yet: {e}", file.path()));
+        let changed = file.changed.swap(false, Ordering::Relaxed);
+        if !last && !changed {
+            return Ok(());
         }
-        file.changed.store(false, Ordering::Relaxed);
         if open.state().is_cleared() {
             self.upload_later(open, self.options.empty_delay);
             return Ok(());
         }
-        self.finish(open).await
+        if last {
+            return self.finish(open, pending).await;
+        }
+        let uploaded = self.upload_pending(open, pending).await;
+        uploaded.inspect_err(|e| warn!("Cannot upload {} yet: {e}", file.path()))
     }
 
-    /// Uploads what is left to upload of a file that nobody has open any more, and forgets it. If that
-    /// is not possible, sees to it that nothing is lost.
-    async fn finish(&self, open: &Arc<OpenFile>) -> Result<()> {
-        let result = self.upload(open).await;
+    /// Uploads what was `pending` when the last handle on a file was closed, and forgets the file. If
+    /// that is not possible, sees to it that nothing is lost.
+    async fn finish(&self, open: &Arc<OpenFile>, pending: Option<Pending>) -> Result<()> {
+        let result = self.upload_pending(open, pending).await;
         match &result {
-            Ok(()) => self.discard_saved(open),
+            Ok(()) => (),
             Err(e) if is_conflict(e) => self.give_way(open, e).await,
             Err(e) => self.keep(open, e).await,
         }
@@ -259,10 +295,25 @@ impl Vfs {
         result
     }
 
-    /// Uploads the changes to a file, if there are any. If that fails, they are still to be uploaded.
+    /// Uploads the changes made to a file until now, if there are any.
     async fn upload(&self, open: &Arc<OpenFile>) -> Result<()> {
-        let _uploading = open.uploading.lock().await;
         let pending = open.state().pending();
+        self.upload_pending(open, pending).await
+    }
+
+    /// Uploads what is `pending`, unless that has been done meanwhile. If it fails, the changes are
+    /// still to be uploaded.
+    async fn upload_pending(&self, open: &Arc<OpenFile>, pending: Option<Pending>) -> Result<()> {
+        if let Some(pending) = pending {
+            self.store(open, pending).await?;
+        }
+        self.discard_saved(open);
+        Ok(())
+    }
+
+    async fn store(&self, open: &Arc<OpenFile>, pending: Pending) -> Result<()> {
+        let _uploading = open.uploading.lock().await;
+        let pending = open.state().still_pending(pending);
         let Some(pending) = pending else {
             return Ok(());
         };
@@ -440,8 +491,13 @@ impl Vfs {
             if open.state().put_off != put_off {
                 return;
             }
-            if open.handles.load(Ordering::Relaxed) == 0 {
-                let _ = vfs.finish(&open).await; // which logs a failure
+            let unused = {
+                let _files = vfs.files();
+                let unused = open.handles.load(Ordering::Relaxed) == 0;
+                unused.then(|| open.state().pending())
+            };
+            if let Some(pending) = unused {
+                let _ = vfs.finish(&open, pending).await; // which logs a failure
             } else if open.state().is_cleared() {
                 if let Err(e) = vfs.upload(&open).await {
                     warn!("Cannot upload {} yet: {e}", open.state().path);
@@ -487,7 +543,7 @@ impl Vfs {
         }
     }
 
-    /// Deletes the local copies, for a program that ends without [shutting down](Self::shut_down).
+    /// Deletes the local copies, for a program that is about to end. Some may still be in use.
     pub fn discard_copies(&self) {
         let _ = std::fs::remove_dir_all(self.spool.path());
     }
@@ -495,16 +551,17 @@ impl Vfs {
     /// Uploads everything that is still to be uploaded. To be called once nothing uses the filesystem
     /// any more. What cannot be uploaded is left in the recovery directory.
     pub async fn shut_down(&self) {
-        let open = self.open_files().into_iter();
-        let changed = open.filter(|open| open.state().is_changed());
-        let uploads = stream::iter(changed);
+        let uploads = stream::iter(self.open_files());
         let uploads = uploads.for_each_concurrent(UPLOADS_AT_ONCE, |open| async move {
+            if !open.state().is_changed() {
+                return self.discard_saved(&open);
+            }
             // Saved first of all, in case there is no time for the upload: a system that shuts down,
             // say, leaves a few seconds.
             let saved = self.rescue(&open).await;
             let path = open.state().path.clone();
             match (self.upload(&open).await, saved) {
-                (Ok(()), _) => self.discard_saved(&open),
+                (Ok(()), _) => (),
                 (Err(e), Ok((copy, _))) => {
                     let copy = copy.display();
                     error!("Could not upload {path}: {e}. The changes are saved as {copy}");
