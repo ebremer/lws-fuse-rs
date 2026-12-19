@@ -203,13 +203,7 @@ impl Storage {
                 return Err(Error::new(ErrorKind::NoSpace, message));
             }
         }
-        let failed = |e: io::Error| {
-            let kind = match e.kind() {
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ErrorKind::NoSpace,
-                _ => ErrorKind::Io,
-            };
-            Error::new(kind, format!("cannot save {url} locally: {e}"))
-        };
+        let failed = |e: io::Error| Error::local(format!("cannot save {url} locally"), &e);
         let mut file = File::create(target).await.map_err(failed)?;
         let mut length = 0;
         while let Some(chunk) = self.chunk(&mut response).await? {

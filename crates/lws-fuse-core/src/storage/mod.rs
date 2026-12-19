@@ -9,6 +9,7 @@ mod listing;
 mod navigation;
 mod read;
 mod request;
+mod write;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -21,6 +22,7 @@ use crate::{Error, ErrorKind, Result};
 pub use listing::Member;
 pub use navigation::Listing;
 pub use read::{Download, RangeRead};
+pub use write::{Expected, Stored};
 
 /// `lws-client` always limits the time of a whole request, body included, which would cut off large
 /// transfers. So its limit is put out of the way, and `request` sets one on each answer and each
@@ -30,7 +32,8 @@ const NO_LIMIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// How a storage is accessed.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// How long the server may take to begin its answer, and to send each further piece of it.
+    /// How long the server may take to begin its answer, and to send each further piece of it or
+    /// receive one of a file.
     pub timeout: Duration,
     /// How often a request is sent before its failure is reported, at least once.
     pub attempts: u32,
@@ -81,6 +84,8 @@ impl Attributes {
 /// A mounted storage, or a container in one.
 pub struct Storage {
     client: Client,
+    /// Whether requests carry credentials.
+    authenticated: bool,
     /// The root of the mount, exactly as the server or the user named it.
     root: Url,
     options: Options,
@@ -131,11 +136,13 @@ impl Storage {
         let mut client = Client::builder()
             .user_agent(concat!("lws-fuse/", env!("CARGO_PKG_VERSION")))
             .timeout(NO_LIMIT);
+        let authenticated = authenticator.is_some();
         if let Some(authenticator) = authenticator {
             client = client.authenticator_arc(authenticator);
         }
         Ok(Self {
             client: client.build()?,
+            authenticated,
             root,
             options,
             tree: navigation::Tree::default(),

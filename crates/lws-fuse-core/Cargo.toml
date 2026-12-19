@@ -16,6 +16,7 @@ httpdate.workspace = true
 lru.workspace = true
 lws-client.workspace = true
 percent-encoding.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }

@@ -1,28 +1,38 @@
-//! A storage as a filesystem: what the adapters serve to the operating system. Read-only, for now.
+//! A storage as a filesystem: what the adapters serve to the operating system.
 
+mod files;
+mod media_type;
+mod open_file;
 mod read_ahead;
+mod recovery;
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{StreamExt, stream};
-use tempfile::NamedTempFile;
-use tokio::sync::Mutex as AsyncMutex;
+use tempfile::TempDir;
 
 use crate::storage::{Attributes, Member, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
-use read_ahead::ReadAhead;
+use open_file::OpenFile;
+use read_ahead::Block;
 
-/// How long attributes are kept: long enough for the burst of questions an operating system has
-/// around every operation.
-const ATTRIBUTE_TTL: Duration = Duration::from_millis(1500);
+pub use files::File;
+pub use open_file::Position;
+
+/// How long attributes and the beginnings of files are kept: long enough for the burst of questions an
+/// operating system has around every operation. Windows Defender, for one, opens a file some 15 times
+/// once it is saved, to read its first bytes.
+const RECENT: Duration = Duration::from_millis(1500);
 /// How long a directory is shown without asking the server again. Programs read the same one several
 /// times in a row.
 const DIRECTORY_TTL: Duration = Duration::from_secs(1);
 /// With more attributes than this, the old ones are cleared out, at most once a second.
 const MANY_ATTRIBUTES: usize = 4096;
+/// How many beginnings of files to keep, which have 128 KiB at most.
+const MOST_BEGINNINGS: usize = 64;
 /// How many files of a directory to ask the server about at once.
 const SIZES_AT_ONCE: usize = 16;
 
@@ -47,36 +57,69 @@ pub struct Entry {
     pub info: Info,
 }
 
+/// How a filesystem deals with changes.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Where to keep the local copies of changed files, in a directory of its own.
+    pub spool: PathBuf,
+    /// Where to save changes that could not be uploaded.
+    pub recovery: PathBuf,
+    /// How long to wait for something to be written to a file that has been cleared or created, before
+    /// it is uploaded empty.
+    pub empty_delay: Duration,
+    /// How long to wait after a failed upload before trying again; twice that after the next failure,
+    /// and so on.
+    pub retry_delay: Duration,
+}
+
+impl Default for Options {
+    /// Saves changes in `.lws/recovery` in the user's home directory.
+    fn default() -> Self {
+        let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
+        Self {
+            spool: std::env::temp_dir(),
+            recovery: home.join(".lws").join("recovery"),
+            empty_delay: Duration::from_secs(2),
+            retry_delay: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The files that are open, or still have changes to upload, by path.
+type OpenFiles = HashMap<StoragePath, Arc<OpenFile>>;
+
 /// A mounted storage.
 pub struct Vfs {
     storage: Storage,
+    options: Options,
     mounted: SystemTime,
-    attributes: Mutex<AttributeCache>,
-}
-
-/// An open file.
-pub struct File {
-    path: StoragePath,
-    content: AsyncMutex<Content>,
-}
-
-/// Where the content of an open file is read from.
-enum Content {
-    /// The server, range by range.
-    Ranges(ReadAhead),
-    /// A copy of the whole file, made when it is first needed: the server ignores ranges, and would
-    /// send the file from its beginning for each.
-    Copy(Option<NamedTempFile>),
+    recent: Mutex<Recent>,
+    /// To be locked before the state of a file, where both are needed.
+    files: Mutex<OpenFiles>,
+    /// The directory for the local copies.
+    spool: TempDir,
+    /// Itself, for what it does later.
+    me: Weak<Self>,
 }
 
 impl Vfs {
-    /// Mounts a storage.
-    pub fn new(storage: Storage) -> Self {
-        Self {
+    /// Mounts a storage. Its operations have to run on a tokio runtime.
+    pub fn new(storage: Storage, options: Options) -> Result<Arc<Self>> {
+        let mut directory = tempfile::Builder::new();
+        let spool = directory.prefix("lws-fuse-").tempdir_in(&options.spool);
+        let spool = spool.map_err(|e| {
+            let place = options.spool.display();
+            Error::local(format!("cannot create a directory in {place}"), &e)
+        })?;
+        Ok(Arc::new_cyclic(|me| Self {
             storage,
+            options,
             mounted: SystemTime::now(),
-            attributes: Mutex::default(),
-        }
+            recent: Mutex::default(),
+            files: Mutex::default(),
+            spool,
+            me: me.clone(),
+        }))
     }
 
     /// The storage that is mounted.
@@ -93,23 +136,39 @@ impl Vfs {
     }
 
     async fn find(&self, path: &StoragePath) -> Result<Option<Info>> {
-        let known = self.attributes().get(path);
+        let open = self.files().get(path).cloned();
+        if let Some(info) = open.and_then(|open| self.local_info(&open)) {
+            return Ok(Some(info));
+        }
+        let (known, changes) = {
+            let recent = self.recent();
+            (recent.attributes(path), recent.changes)
+        };
         let found = match known {
             Some(known) => known,
             None => {
                 let found = self.storage.stat(path).await?;
-                self.attributes().put(path, found.clone());
+                self.recent().put_attributes(changes, path, found.clone());
                 found
             }
         };
-        Ok(found.map(|a| self.info(a.directory, a.size, a.modified)))
+        Ok(found.map(|a| self.info_of(a.directory, a.size, a.modified)))
     }
 
-    fn attributes(&self) -> std::sync::MutexGuard<'_, AttributeCache> {
-        self.attributes.lock().unwrap_or_else(|e| e.into_inner())
+    fn files(&self) -> MutexGuard<'_, OpenFiles> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn info(&self, directory: bool, size: u64, modified: Option<SystemTime>) -> Info {
+    /// Forgets what is known about `path`, after a change there.
+    fn forget(&self, path: &StoragePath) {
+        self.recent().forget(path);
+    }
+
+    fn recent(&self) -> MutexGuard<'_, Recent> {
+        self.recent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn info_of(&self, directory: bool, size: u64, modified: Option<SystemTime>) -> Info {
         Info {
             directory,
             size,
@@ -117,7 +176,8 @@ impl Vfs {
         }
     }
 
-    /// What is in the directory at `path`, in the order of the names.
+    /// What is in the directory at `path`, in the order of the names. That includes the files created
+    /// here that have not been uploaded yet.
     pub async fn read_dir(&self, path: &StoragePath) -> Result<Vec<Entry>> {
         let listing = self.storage.listing(path, DIRECTORY_TTL).await?;
         let members: Vec<Member> = listing.members().cloned().collect();
@@ -125,7 +185,31 @@ impl Vfs {
         let entries = entries
             .buffered(SIZES_AT_ONCE)
             .filter_map(std::future::ready);
-        Ok(entries.collect().await)
+        let mut entries: Vec<Entry> = entries.collect().await;
+
+        for (file, open) in self.open_in(path) {
+            let name = file.split().filter(|(directory, _)| directory == path);
+            let (Some((_, name)), Some(info)) = (name, self.local_info(&open)) else {
+                continue;
+            };
+            let place = entries.binary_search_by(|e| e.name.as_str().cmp(name));
+            let entry = Entry {
+                name: name.to_owned(),
+                info,
+            };
+            match place {
+                Ok(i) => entries[i] = entry,
+                Err(i) => entries.insert(i, entry),
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The open files in the directory at `path`, and in those below it.
+    fn open_in(&self, path: &StoragePath) -> Vec<(StoragePath, Arc<OpenFile>)> {
+        let files = self.files();
+        let below = files.iter().filter(|(p, _)| *p != path && path.contains(p));
+        below.map(|(p, open)| (p.clone(), open.clone())).collect()
     }
 
     /// A listed member, whose size is asked for if the listing leaves it out. `None` if it has gone
@@ -143,101 +227,126 @@ impl Vfs {
             // That one file cannot be looked at does not hide the directory.
             Some(Err(e)) => {
                 tracing::debug!("The size of {path} is unknown: {e}");
-                self.info(false, 0, member.modified)
+                self.info_of(false, 0, member.modified)
             }
             None => {
                 let size = member.size.unwrap_or_default();
-                self.info(member.directory, size, member.modified)
+                self.info_of(member.directory, size, member.modified)
             }
         };
         let name = member.name;
         Some(Entry { name, info })
     }
 
-    /// Opens the file at `path`, for reading with [`read`](Self::read).
-    pub fn open(&self, path: StoragePath) -> File {
-        File {
-            path,
-            content: AsyncMutex::new(Content::Ranges(ReadAhead::default())),
+    /// Creates the directory `path`, whose path is returned. This can be another than asked for: the
+    /// server chooses the name.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Exists`] if there is something at `path`.
+    pub async fn create_dir(&self, path: &StoragePath) -> Result<StoragePath> {
+        if self.find(path).await?.is_some() {
+            return Err(Error::new(ErrorKind::Exists, format!("{path} exists")));
         }
+        let created = self.storage.create_directory(path).await;
+        self.forget(path);
+        let created = created?;
+        self.forget(&created);
+        Ok(created)
     }
 
-    /// Reads up to `length` bytes from `offset`: all of them, unless the file ends before.
-    pub async fn read(&self, file: &File, offset: u64, length: usize) -> Result<Vec<u8>> {
-        let mut content = file.content.lock().await;
-        let copy = match &mut *content {
-            Content::Ranges(ahead) => {
-                let fetch = |from, length| self.storage.read_range(&file.path, from, length);
-                let read = ahead.read(offset, length, fetch).await?;
-                if read.range_ignored {
-                    tracing::debug!("The server ignores ranges; {} is read whole", file.path);
-                    *content = Content::Copy(None);
-                }
-                return Ok(read.data);
-            }
-            Content::Copy(Some(copy)) => copy,
-            Content::Copy(missing) => missing.insert(self.copy(&file.path).await?),
-        };
-        read_at(copy, offset, length).map_err(|e| local(&file.path, &e))
+    /// Deletes the directory at `path`, which has to be empty.
+    pub async fn remove_dir(&self, path: &StoragePath) -> Result<()> {
+        // The server has to refuse this if there is something in it. But if it did not, that would be
+        // lost.
+        self.check_empty(path).await?;
+        self.storage.delete(path, true).await?;
+        self.forget(path);
+        Ok(())
     }
 
-    async fn copy(&self, path: &StoragePath) -> Result<NamedTempFile> {
-        let mut builder = tempfile::Builder::new();
-        let copy = builder.prefix("lws-fuse-").tempfile();
-        let copy = copy.map_err(|e| local(path, &e))?;
-        match self.storage.download(path, copy.path()).await? {
-            Some(_) => Ok(copy),
-            None => {
-                let message = format!("no such file: {path}");
-                Err(Error::new(ErrorKind::NotFound, message))
-            }
+    /// Checks that a directory is empty, as it has to be to be deleted.
+    ///
+    /// # Errors
+    /// [`ErrorKind::NotEmpty`] if it is not. A file counts that has not been uploaded yet.
+    pub async fn check_empty(&self, path: &StoragePath) -> Result<()> {
+        let open = self.open_in(path);
+        let here = open.iter().any(|(_, f)| f.state().length().is_some());
+        let listing = self.storage.listing(path, DIRECTORY_TTL).await?;
+        if here || listing.members().next().is_some() {
+            let message = format!("{path} is not empty");
+            return Err(Error::new(ErrorKind::NotEmpty, message));
         }
+        Ok(())
     }
 }
 
-fn local(path: &StoragePath, error: &io::Error) -> Error {
-    let message = format!("the local copy of {path} cannot be used: {error}");
-    Error::new(ErrorKind::Io, message)
-}
-
-fn read_at(copy: &NamedTempFile, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    let mut copy = copy.as_file();
-    copy.seek(SeekFrom::Start(offset))?;
-    let mut data = Vec::new();
-    copy.take(length as u64).read_to_end(&mut data)?;
-    Ok(data)
-}
-
-/// What was found at each path lately, `None` where there was nothing.
-struct AttributeCache {
-    entries: HashMap<StoragePath, (Instant, Option<Attributes>)>,
+/// What was learned from the server lately.
+struct Recent {
+    /// By path; `None` where there was nothing.
+    attributes: HashMap<StoragePath, (Instant, Option<Attributes>)>,
+    beginnings: HashMap<StoragePath, (Instant, Block)>,
+    /// How often something was changed here. What was asked for before the last change is not kept, as
+    /// it may be how things were before.
+    changes: u64,
     cleared: Instant,
 }
 
-impl Default for AttributeCache {
+impl Default for Recent {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            attributes: HashMap::new(),
+            beginnings: HashMap::new(),
+            changes: 0,
             cleared: Instant::now(),
         }
     }
 }
 
-impl AttributeCache {
-    fn get(&self, path: &StoragePath) -> Option<Option<Attributes>> {
-        let (at, found) = self.entries.get(path)?;
-        (at.elapsed() < ATTRIBUTE_TTL).then(|| found.clone())
+impl Recent {
+    fn attributes(&self, path: &StoragePath) -> Option<Option<Attributes>> {
+        let (at, found) = self.attributes.get(path)?;
+        (at.elapsed() < RECENT).then(|| found.clone())
     }
 
-    fn put(&mut self, path: &StoragePath, found: Option<Attributes>) {
+    /// Keeps what was found after `changes` changes.
+    fn put_attributes(&mut self, changes: u64, path: &StoragePath, found: Option<Attributes>) {
+        if changes != self.changes {
+            return;
+        }
         let now = Instant::now();
-        self.entries.insert(path.clone(), (now, found));
+        self.attributes.insert(path.clone(), (now, found));
         let due = now.duration_since(self.cleared) >= Duration::from_secs(1);
-        if self.entries.len() > MANY_ATTRIBUTES && due {
-            self.entries
-                .retain(|_, (at, _)| now.duration_since(*at) < ATTRIBUTE_TTL);
+        if self.attributes.len() > MANY_ATTRIBUTES && due {
+            self.attributes
+                .retain(|_, (at, _)| now.duration_since(*at) < RECENT);
             self.cleared = now;
         }
+    }
+
+    fn beginning(&self, path: &StoragePath) -> Option<Block> {
+        let (at, block) = self.beginnings.get(path)?;
+        (at.elapsed() < RECENT).then(|| block.clone())
+    }
+
+    /// Keeps what was read after `changes` changes.
+    fn put_beginning(&mut self, changes: u64, path: &StoragePath, block: Block) {
+        if changes != self.changes {
+            return;
+        }
+        self.beginnings.retain(|_, (at, _)| at.elapsed() < RECENT);
+        if self.beginnings.len() < MOST_BEGINNINGS {
+            let entry = (Instant::now(), block);
+            self.beginnings.insert(path.clone(), entry);
+        }
+    }
+
+    /// Forgets `path`, everything below it, and the directory it is in.
+    fn forget(&mut self, path: &StoragePath) {
+        let parent = path.split().map(|(parent, _)| parent);
+        self.attributes
+            .retain(|p, _| !path.contains(p) && Some(p) != parent.as_ref());
+        self.beginnings.retain(|p, _| !path.contains(p));
+        self.changes += 1;
     }
 }
 
@@ -245,19 +354,48 @@ impl AttributeCache {
 mod tests {
     use super::*;
 
+    fn path(i: usize) -> StoragePath {
+        StoragePath::parse(&format!("/f{i}")).unwrap()
+    }
+
     #[test]
     fn old_attributes_are_cleared_out() {
-        let mut cache = AttributeCache::default();
-        let path = |i: usize| StoragePath::parse(&format!("/f{i}")).unwrap();
+        let mut recent = Recent::default();
         for i in 0..=MANY_ATTRIBUTES {
-            cache.put(&path(i), None);
+            recent.put_attributes(0, &path(i), None);
         }
-        assert_eq!(cache.entries.len(), MANY_ATTRIBUTES + 1);
-        assert_eq!(cache.get(&path(0)), Some(None));
+        assert_eq!(recent.attributes.len(), MANY_ATTRIBUTES + 1);
+        assert_eq!(recent.attributes(&path(0)), Some(None));
 
-        std::thread::sleep(ATTRIBUTE_TTL);
-        assert_eq!(cache.get(&path(0)), None, "too old");
-        cache.put(&path(0), None);
-        assert_eq!(cache.entries.len(), 1);
+        std::thread::sleep(RECENT);
+        assert_eq!(recent.attributes(&path(0)), None, "too old");
+        recent.put_attributes(0, &path(0), None);
+        assert_eq!(recent.attributes.len(), 1);
+    }
+
+    #[test]
+    fn only_so_many_beginnings_are_kept() {
+        let mut recent = Recent::default();
+        for i in 0..MOST_BEGINNINGS * 2 {
+            recent.put_beginning(0, &path(i), Block::default());
+        }
+        assert_eq!(recent.beginnings.len(), MOST_BEGINNINGS);
+        std::thread::sleep(RECENT);
+        recent.put_beginning(0, &path(0), Block::default());
+        assert_eq!(recent.beginnings.len(), 1);
+    }
+
+    #[test]
+    fn what_was_asked_before_a_change_is_not_kept() {
+        let mut recent = Recent::default();
+        recent.forget(&path(1));
+        recent.put_attributes(0, &path(0), None);
+        recent.put_beginning(0, &path(0), Block::default());
+        assert_eq!(recent.attributes(&path(0)), None);
+        assert!(recent.beginning(&path(0)).is_none());
+        recent.put_beginning(1, &path(0), Block::default());
+        assert!(recent.beginning(&path(0)).is_some());
+        recent.forget(&path(0));
+        assert!(recent.beginning(&path(0)).is_none());
     }
 }

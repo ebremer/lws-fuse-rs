@@ -12,9 +12,9 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use lws_client::Url;
 use lws_client::auth::{Authenticator, BearerTokenAuthenticator};
-use lws_fuse_core::storage::{Options, Storage};
-use lws_fuse_core::vfs::Vfs;
-use tracing::{error, info};
+use lws_fuse_core::storage::{self, Storage};
+use lws_fuse_core::vfs::{self, Vfs};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 
@@ -28,7 +28,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Mount a storage, read-only for now, until Ctrl-C is pressed
+    /// Mount a storage until Ctrl-C is pressed
     #[command(after_help = adapter::NOTICE)]
     Mount(Mount),
 }
@@ -71,21 +71,35 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
         std::env::var("LWS_TOKEN").ok(),
     )?;
     let authenticator = token.map(|token| for_origin(&options.url, token));
-    let storage = Storage::open(options.url.clone(), authenticator, Options::default());
+    let accessed = storage::Options::default();
+    let storage = Storage::open(options.url.clone(), authenticator, accessed);
     let storage = runtime.block_on(storage)?;
     let root = storage.root().clone();
-    let mounted = adapter::mount(
-        Vfs::new(storage),
-        runtime.handle().clone(),
-        &options.mount_point,
-    )?;
+    let kept = vfs::Options::default();
+    let recovery = kept.recovery.clone();
+    let vfs = Vfs::new(storage, kept)?;
+    let runs_on = runtime.handle().clone();
+    let mounted = adapter::mount(vfs.clone(), runs_on, &options.mount_point)?;
     info!(
         "Mounted {root} at {}; press Ctrl-C to unmount",
         options.mount_point
     );
     runtime.block_on(stopped);
     info!("Unmounting {}", options.mount_point);
+    // Unmounting waits for the uploads under way, and then the rest is uploaded. That can take longer
+    // than the user wants to wait, or than Windows does when it is shut down.
+    let again = runtime.block_on(async { stop_signals() })?;
+    let impatient = vfs.clone();
+    runtime.spawn(async move {
+        again.await;
+        impatient.discard_copies();
+        let recovery = recovery.display();
+        warn!("Stopped before everything was uploaded; what was not is saved in {recovery}");
+        std::process::exit(1);
+    });
+    runtime.block_on(vfs.save_changes());
     mounted.unmount();
+    runtime.block_on(vfs.shut_down());
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http_body_util::channel::Channel;
@@ -11,11 +11,13 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName,
-    LAST_MODIFIED, LINK, RANGE, RETRY_AFTER, WWW_AUTHENTICATE,
+    ACCEPT_RANGES, AUTHORIZATION, AsHeaderName, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    HeaderName, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED, LINK, LOCATION, RANGE, RETRY_AFTER,
+    TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
+use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
 use crate::{Failure, Resource, Settings, State, lock};
@@ -23,8 +25,25 @@ use crate::{Failure, Resource, Settings, State, lock};
 const LWS: &str = "https://www.w3.org/ns/lws#";
 const DCTERMS: &str = "http://purl.org/dc/terms/";
 const PROFILE: &str = r#"application/ld+json; profile="https://www.w3.org/ns/lws/v1""#;
-/// When everything was last modified, for `Last-Modified` and for listings.
-const MODIFIED: (&str, &str) = ("Wed, 01 Jan 2025 00:00:00 GMT", "2025-01-01T00:00:00Z");
+/// What stays as it is in a path (RFC 3986 `pchar`, but for `%`).
+const ENCODED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'*')
+    .remove(b'+')
+    .remove(b',')
+    .remove(b';')
+    .remove(b'=')
+    .remove(b':')
+    .remove(b'@');
 
 type Body = BoxBody<Bytes, io::Error>;
 
@@ -62,32 +81,32 @@ pub async fn answer(
     address: SocketAddr,
     state: &Mutex<State>,
 ) -> io::Result<Response<Body>> {
-    let path = request.uri().path().to_owned();
-    let query = request.uri().query().map(str::to_owned);
-    let head = request.method() == Method::HEAD;
-    let (answer, failure, settings) = {
+    let (request, body) = request.into_parts();
+    let head = request.method == Method::HEAD;
+    let (failure, settings) = {
         let mut state = lock(state);
-        let target = request.uri().path_and_query().expect("a path");
-        let line = format!("{} {target}", request.method());
+        let target = request.uri.path_and_query().expect("a path");
+        let line = format!("{} {target}", request.method);
         if state.settings.verbose {
             println!("{line}");
         }
         state.requests.push(line);
-        let failure = state.failures.pop().flatten();
-        let answer = match &failure {
-            Some(Failure::Status(status)) => Answer::status(*status),
-            Some(Failure::RetryAfter(status, after)) => {
-                Answer::status(*status).header(RETRY_AFTER, after)
-            }
-            _ => state.serve(&request, &path, query.as_deref(), address),
-        };
-        (answer, failure, state.settings.clone())
+        (state.failures.pop().flatten(), state.settings.clone())
+    };
+    if failure == Some(Failure::Stall) {
+        std::future::pending::<()>().await;
+    }
+    let body = received(body, settings.read_pause).await?;
+    let answer = match &failure {
+        Some(Failure::Status(status)) => Answer::status(*status),
+        Some(Failure::RetryAfter(status, after)) => {
+            Answer::status(*status).header(RETRY_AFTER, after)
+        }
+        _ => lock(state).serve(&request, body, address),
     };
     tokio::time::sleep(settings.delay).await;
-    match failure {
-        Some(Failure::Disconnect) => return Err(io::Error::other("disconnected on purpose")),
-        Some(Failure::Stall) => std::future::pending().await,
-        _ => {}
+    if failure == Some(Failure::Disconnect) {
+        return Err(io::Error::other("disconnected on purpose"));
     }
 
     let mut response = Response::builder().status(answer.status);
@@ -109,6 +128,18 @@ pub async fn answer(
         }
     };
     Ok(response.body(body).expect("a valid response"))
+}
+
+/// A request's body, read with a pause after each piece.
+async fn received(mut body: Incoming, pause: Duration) -> io::Result<Bytes> {
+    let mut received = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(piece) = frame.map_err(io::Error::other)?.into_data() {
+            received.extend_from_slice(&piece);
+        }
+        tokio::time::sleep(pause).await;
+    }
+    Ok(received.into())
 }
 
 fn whole(body: Bytes) -> Body {
@@ -139,36 +170,166 @@ fn trickled(body: Bytes, pause: Duration) -> Body {
     channel.boxed()
 }
 
+fn text(request: &Parts, header: impl AsHeaderName) -> Option<&str> {
+    request.headers.get(header)?.to_str().ok()
+}
+
+/// Whether a request is about a container, going by its links.
+fn wants_container(request: &Parts) -> bool {
+    let links = request.headers.get_all(LINK).iter();
+    let container = format!("<{LWS}Container>");
+    links.filter_map(|l| l.to_str().ok()).any(|link| {
+        link.contains(&container) && (link.contains("rel=\"type\"") || link.contains("rel=type"))
+    })
+}
+
+/// The name in a path: its last segment, decoded.
+fn name(path: &str) -> String {
+    let name = path.trim_end_matches('/').rsplit('/').next();
+    let name = percent_decode_str(name.unwrap_or_default());
+    name.decode_utf8_lossy().into_owned()
+}
+
 impl State {
-    fn serve(
-        &self,
-        request: &Request<Incoming>,
-        path: &str,
-        query: Option<&str>,
-        address: SocketAddr,
-    ) -> Answer {
-        if !matches!(*request.method(), Method::GET | Method::HEAD) {
-            return Answer::status(405);
-        }
+    fn serve(&mut self, request: &Parts, body: Bytes, address: SocketAddr) -> Answer {
+        let path = request.uri.path();
         let origin = format!("http://{address}");
         if path == "/storage" {
             return self.description(&origin);
         }
         if let Some(token) = &self.settings.required_token {
-            let presented = request.headers().get(AUTHORIZATION);
-            if presented.is_none_or(|p| *p != format!("Bearer {token}")) {
+            if text(request, AUTHORIZATION) != Some(&format!("Bearer {token}")) {
                 return Answer::status(401).header(WWW_AUTHENTICATE, "Bearer");
             }
+        }
+        let chunked = request.headers.contains_key(TRANSFER_ENCODING);
+        if chunked && self.settings.length_required {
+            return Answer::status(411);
+        }
+        match request.method {
+            Method::POST => return self.create(request, path, body, &origin),
+            Method::PUT => return self.replace(request, path, body),
+            Method::DELETE => return self.delete(request, path),
+            Method::GET | Method::HEAD => {}
+            _ => return Answer::status(405),
         }
         let Some(resource) = self.resources.get(path) else {
             return Answer::status(404);
         };
         if resource.container {
-            self.listing(resource, path, query, &origin)
+            self.listing(resource, path, request.uri.query(), &origin)
         } else {
             let answer = resource.describe(Answer::status(200), path, &self.settings, &origin);
-            let range = request.headers().get(RANGE).and_then(|r| r.to_str().ok());
-            resource.content(answer, range, &self.settings)
+            resource.content(answer, text(request, RANGE), &self.settings)
+        }
+    }
+
+    /// Creates a resource in the container at `path`.
+    fn create(&mut self, request: &Parts, path: &str, body: Bytes, origin: &str) -> Answer {
+        if let Some(status) = self.settings.write_status {
+            return Answer::status(status);
+        }
+        let Some(parent) = self.resources.get(path) else {
+            return Answer::status(404);
+        };
+        if !parent.container || self.settings.refuse_post_to.as_deref() == Some(path) {
+            return Answer::status(405);
+        }
+        self.versions += 1;
+        let number = self.versions;
+        let container = wants_container(request);
+        let mut wanted = text(request, "slug").map_or_else(|| format!("r{number}"), name);
+        if self.settings.rename_on_create {
+            wanted += "-srv";
+        }
+        let mut members = self.resources.iter();
+        if members.any(|(p, r)| r.parent.as_deref() == Some(path) && name(p) == wanted) {
+            wanted += &format!("-{number}");
+        }
+        let directory = if self.settings.flat_ids {
+            format!("/id/{number}/")
+        } else {
+            path.to_owned()
+        };
+        let encoded = utf8_percent_encode(&wanted, ENCODED);
+        let id = format!("{directory}{encoded}{}", if container { "/" } else { "" });
+        let resource = Resource {
+            container,
+            parent: Some(path.to_owned()),
+            data: if container { Bytes::new() } else { body },
+            media_type: text(request, CONTENT_TYPE).unwrap_or_default().to_owned(),
+            version: number,
+            modified: SystemTime::now(),
+        };
+        let mut answer = resource.describe(Answer::status(201), &id, &self.settings, origin);
+        if !self.settings.omit_location {
+            let elsewhere = self.settings.location_origin.as_deref().unwrap_or_default();
+            answer = answer.header(LOCATION, format!("{elsewhere}{id}"));
+        }
+        if !self.settings.etag_on_writes {
+            answer.headers.remove(ETAG);
+        }
+        self.resources.insert(id.clone(), resource);
+        self.created.push(id);
+        answer
+    }
+
+    /// Replaces the content of the resource at `path`.
+    fn replace(&mut self, request: &Parts, path: &str, body: Bytes) -> Answer {
+        if let Some(status) = self.settings.write_status {
+            return Answer::status(status);
+        }
+        let current = self.resources.get_mut(path);
+        let etag = current.as_ref().map(|r| r.etag());
+        let if_match = text(request, IF_MATCH);
+        let refused = text(request, IF_NONE_MATCH) == Some("*") && etag.is_some();
+        if refused || if_match.is_some_and(|wanted| etag.as_deref() != Some(wanted)) {
+            return Answer::status(412);
+        }
+        let Some(resource) = current else {
+            return Answer::status(404); // only a POST creates
+        };
+        if resource.container {
+            return Answer::status(409);
+        }
+        self.versions += 1;
+        resource.data = body;
+        resource.media_type = text(request, CONTENT_TYPE).unwrap_or_default().to_owned();
+        resource.version = self.versions;
+        resource.modified = SystemTime::now();
+        let answer = Answer::status(204);
+        if self.settings.etag_on_writes {
+            answer.header(ETAG, resource.etag())
+        } else {
+            answer
+        }
+    }
+
+    fn delete(&mut self, request: &Parts, path: &str) -> Answer {
+        if let Some(status) = self.settings.delete_status {
+            return Answer::status(status);
+        }
+        if path == crate::ROOT {
+            return Answer::status(405);
+        }
+        if !self.resources.contains_key(path) {
+            return Answer::status(404);
+        }
+        let whole = self.settings.delete_members_too || text(request, "depth") == Some("infinity");
+        let mut members = self.resources.values();
+        if !whole && members.any(|r| r.parent.as_deref() == Some(path)) {
+            return Answer::status(409);
+        }
+        self.remove_with_members(path);
+        Answer::status(204)
+    }
+
+    fn remove_with_members(&mut self, path: &str) {
+        self.resources.remove(path);
+        let members = self.resources.iter();
+        let members = members.filter(|(_, r)| r.parent.as_deref() == Some(path));
+        for member in members.map(|(p, _)| p.clone()).collect::<Vec<_>>() {
+            self.remove_with_members(&member);
         }
     }
 
@@ -257,11 +418,15 @@ impl Resource {
         }
     }
 
+    fn etag(&self) -> String {
+        format!("\"v{}\"", self.version)
+    }
+
     /// Adds the headers about the resource at `path`.
     fn describe(&self, answer: Answer, path: &str, settings: &Settings, origin: &str) -> Answer {
         let mut answer = answer
-            .header(ETAG, format!("\"v{}\"", self.version))
-            .header(LAST_MODIFIED, MODIFIED.0);
+            .header(ETAG, self.etag())
+            .header(LAST_MODIFIED, httpdate::fmt_http_date(self.modified));
         let kind = self.kind();
         let (mut own_type, mut own_linkset) = (String::new(), String::new());
         if settings.user_defined_links {
@@ -325,9 +490,7 @@ impl Resource {
         item.insert("id".into(), path.into());
         item.insert("type".into(), self.kind().into());
         if settings.exposed_metadata {
-            let name = path.trim_end_matches('/').rsplit('/').next();
-            let name = percent_decode_str(name.unwrap_or_default()).decode_utf8_lossy();
-            let title = json!({"@value": name, "@language": "en"});
+            let title = json!({"@value": name(path), "@language": "en"});
             let date = "http://www.w3.org/2001/XMLSchema#dateTime";
             let modified = json!({"@value": "1999-12-31T23:59:59Z", "@type": date});
             item.insert(format!("{DCTERMS}title"), title);
@@ -335,7 +498,8 @@ impl Resource {
         }
         if !self.container {
             let mut representation = Map::new();
-            representation.insert("format".into(), self.media_type.clone().into());
+            let media_type = self.media_type.split(';').next().unwrap_or_default();
+            representation.insert("format".into(), media_type.into());
             if !settings.minimal_listing {
                 representation.insert("size".into(), self.data.len().into());
             }
@@ -346,8 +510,17 @@ impl Resource {
             }
         }
         if !settings.minimal_listing {
-            item.insert("modified".into(), MODIFIED.1.into());
+            item.insert("modified".into(), rfc3339(self.modified).into());
         }
         item.into()
     }
+}
+
+/// A date such as `2025-01-01T00:00:00Z`.
+fn rfc3339(time: SystemTime) -> String {
+    const MONTHS: &str = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    let date = httpdate::fmt_http_date(time); // such as `Wed, 01 Jan 2025 00:00:00 GMT`
+    let month = MONTHS.find(&date[8..11]).expect("a month") / 3 + 1;
+    let (day, year, clock) = (&date[5..7], &date[12..16], &date[17..25]);
+    format!("{year}-{month:02}-{day}T{clock}Z")
 }

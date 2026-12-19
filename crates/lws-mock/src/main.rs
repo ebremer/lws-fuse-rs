@@ -1,6 +1,6 @@
 //! Runs the mock server by hand: `cargo run -p lws-mock [-- port] [flat] [paged] [links] [exposed]`.
 //!
-//! - `flat`: adds a folder whose URIs don't mirror the hierarchy
+//! - `flat`: URIs that don't mirror the hierarchy, for a folder added and for what is created
 //! - `paged`: lists two members to a page
 //! - `links`, `exposed`: user-defined links, and metadata exposed in listings
 
@@ -22,6 +22,7 @@ async fn main() -> std::io::Result<()> {
     server.set(|s| {
         s.verbose = true;
         s.page_size = if has("paged") { 2 } else { 0 };
+        s.flat_ids = has("flat");
         s.user_defined_links = has("links");
         s.exposed_metadata = has("exposed");
     });

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lws_client::Url;
-use lws_fuse_core::storage::{Options, Storage};
-use lws_fuse_core::vfs::{File, Vfs};
+use lws_fuse_core::storage::{self, Storage};
+use lws_fuse_core::vfs::{File, Options, Vfs};
 use lws_fuse_core::{ErrorKind, StoragePath};
 use lws_mock::{Failure, MockServer, ROOT};
 
@@ -13,13 +13,14 @@ fn path(p: &str) -> StoragePath {
     StoragePath::parse(p).unwrap()
 }
 
-fn mounted(server: &MockServer) -> Vfs {
-    let options = Options {
+fn mounted(server: &MockServer) -> Arc<Vfs> {
+    let options = storage::Options {
         backoff: Duration::from_millis(10),
-        ..Options::default()
+        ..storage::Options::default()
     };
     let root = Url::parse(&server.root()).unwrap();
-    Vfs::new(Storage::at(root, None, options).unwrap())
+    let storage = Storage::at(root, None, options).unwrap();
+    Vfs::new(storage, Options::default()).unwrap()
 }
 
 fn pattern(size: usize) -> Vec<u8> {
@@ -98,7 +99,7 @@ async fn sizes_a_listing_leaves_out_are_asked_for_together() {
     }
     server.mkdir("/alice/sub/");
     server.set(|s| s.delay = Duration::from_millis(50));
-    let vfs = Arc::new(mounted(&server));
+    let vfs = mounted(&server);
 
     let started = SystemTime::now();
     // As a task of its own, as an adapter may do it.
@@ -164,6 +165,37 @@ async fn small_reads_in_sequence_need_few_requests() {
     let file = vfs.open(path("/big.bin"));
     assert!(read_all(&vfs, &file, 4096).await == data);
     assert!(server.count("GET /alice/big.bin") <= 6, "instead of 768");
+}
+
+/// As Windows Defender does with every file that was saved.
+#[tokio::test]
+async fn a_file_opened_again_and_again_is_not_fetched_each_time() {
+    let server = MockServer::start().await;
+    let data = pattern(1024 * 1024);
+    server.add_file("/alice/big.bin", ROOT, data.clone(), "image/png");
+    server.put_file("/alice/small.txt", "small");
+    let vfs = mounted(&server);
+    let read = async |name: &str, offset: u64, length| {
+        let file = vfs.open(path(name));
+        let read = vfs.read(&file, offset, length).await.unwrap();
+        vfs.close(&file).await.unwrap();
+        read
+    };
+    let fetched = |name: &str| server.count(&format!("GET /alice/{name}"));
+    assert!(read("/big.bin", 0, 1024 * 1024).await == data);
+    for _ in 0..15 {
+        assert_eq!(read("/small.txt", 0, 64).await, b"small");
+        assert_eq!(read("/small.txt", 3, 64).await, b"ll");
+        assert_eq!(read("/big.bin", 0, 64).await, data[..64]);
+    }
+    assert_eq!((fetched("small.txt"), fetched("big.bin")), (1, 1));
+    let end = 1024 * 1024 - 8;
+    assert_eq!(read("/big.bin", end, 64).await, data[end as usize..]);
+    assert_eq!(fetched("big.bin"), 2, "only the beginning is kept");
+
+    server.put_file("/alice/small.txt", "other");
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(read("/small.txt", 0, 64).await, b"other");
 }
 
 #[tokio::test]

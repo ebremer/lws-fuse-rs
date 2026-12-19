@@ -7,19 +7,40 @@
 
 use std::future::Future;
 
+use bytes::Bytes;
+
 use crate::Result;
 use crate::storage::RangeRead;
 
 const FIRST_WINDOW: usize = 128 * 1024;
 const LAST_WINDOW: usize = 4 * 1024 * 1024;
 
+/// A part of a file.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Block {
+    data: Bytes,
+    start: u64,
+    /// The file ends with it.
+    at_end: bool,
+}
+
+impl Block {
+    /// The beginning of the file, as far as it is in here, and no more than one first window of it.
+    fn beginning(&self) -> Option<Self> {
+        let length = self.data.len().min(FIRST_WINDOW);
+        (self.start == 0).then(|| Self {
+            // Not a slice, which would keep all of a large block.
+            data: Bytes::copy_from_slice(&self.data[..length]),
+            start: 0,
+            at_end: self.at_end && length == self.data.len(),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ReadAhead {
-    /// The bytes last fetched, which begin at `start`.
-    block: Vec<u8>,
-    start: u64,
-    /// The file ends with the block.
-    at_end: bool,
+    /// What was last fetched.
+    block: Block,
     /// Where the next read begins, if it goes on in sequence.
     next: u64,
     window: usize,
@@ -28,9 +49,7 @@ pub(super) struct ReadAhead {
 impl Default for ReadAhead {
     fn default() -> Self {
         Self {
-            block: Vec::new(),
-            start: 0,
-            at_end: false,
+            block: Block::default(),
             next: 0,
             window: FIRST_WINDOW,
         }
@@ -38,6 +57,21 @@ impl Default for ReadAhead {
 }
 
 impl ReadAhead {
+    /// Whether nothing has been read yet.
+    pub(super) fn is_new(&self) -> bool {
+        self.next == 0 && self.block.data.is_empty()
+    }
+
+    /// Goes on from what someone else has fetched.
+    pub(super) fn begin_with(&mut self, block: Block) {
+        self.block = block;
+    }
+
+    /// The beginning of the file, if it was fetched last.
+    pub(super) fn beginning(&self) -> Option<Block> {
+        self.block.beginning()
+    }
+
     /// Reads up to `length` bytes from `offset`, with `fetch` if the block does not hold them.
     pub(super) async fn read<F, A>(
         &mut self,
@@ -50,11 +84,11 @@ impl ReadAhead {
         A: Future<Output = Result<RangeRead>>,
     {
         let end = offset.saturating_add(length as u64);
-        let held = self.start + self.block.len() as u64;
-        if offset < self.start || (end > held && !self.at_end) {
+        let held = self.block.start + self.block.data.len() as u64;
+        if offset < self.block.start || (end > held && !self.block.at_end) {
             if offset != self.next {
                 self.window = FIRST_WINDOW;
-            } else if !self.block.is_empty() {
+            } else if !self.block.data.is_empty() {
                 self.window = (self.window * 2).min(LAST_WINDOW);
             }
             let wanted = length.max(self.window);
@@ -63,16 +97,19 @@ impl ReadAhead {
                 read.data.truncate(length);
                 return Ok(read);
             }
-            self.at_end = read.data.len() < wanted;
-            self.block = read.data;
-            self.start = offset;
+            self.block = Block {
+                at_end: read.data.len() < wanted,
+                data: read.data.into(),
+                start: offset,
+            };
         }
         self.next = end;
-        let from = usize::try_from(offset - self.start).unwrap_or(usize::MAX);
-        let from = from.min(self.block.len());
-        let to = from.saturating_add(length).min(self.block.len());
+        let data = &self.block.data;
+        let from = usize::try_from(offset - self.block.start).unwrap_or(usize::MAX);
+        let from = from.min(data.len());
+        let to = from.saturating_add(length).min(data.len());
         Ok(RangeRead {
-            data: self.block[from..to].to_vec(),
+            data: data[from..to].to_vec(),
             range_ignored: false,
         })
     }

@@ -8,14 +8,12 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use winfsp_wrs::{SecurityDescriptor, U16CStr, U16CString};
 
-/// Lets the user who mounts the drive read it, and besides them only the system and administrators.
-/// Other users of the computer would otherwise get at the storage with this user's credentials.
-///
-/// Only read, because writing is not implemented yet. WinFsp tells programs that the volume is
-/// read-only, but leaves it to these rules to keep them from opening a file for writing.
+/// Lets the user who mounts the drive use it, and besides them only the system and administrators.
+/// Other users of the computer would otherwise get at the storage with this user's credentials. What
+/// this user may do in the storage is up to the server.
 pub fn private() -> io::Result<SecurityDescriptor> {
     let me = current_user()?;
-    let rules = format!("O:{me}G:{me}D:P(A;;FRFX;;;SY)(A;;FRFX;;;BA)(A;;FRFX;;;{me})");
+    let rules = format!("O:{me}G:{me}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{me})");
     let rules = U16CString::from_str(rules).map_err(io::Error::other)?;
     SecurityDescriptor::from_wstr(&rules).map_err(io::Error::other)
 }

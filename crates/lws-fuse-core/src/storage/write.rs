@@ -1,0 +1,315 @@
+//! Creating, replacing and deleting.
+
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::BytesMut;
+use futures_util::stream;
+use lws_client::{Body, Error as RequestError, Url};
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
+use tracing::{debug, warn};
+
+use super::Storage;
+use super::request::Twice;
+use crate::path::name_of;
+use crate::{Error, ErrorKind, Result, StoragePath};
+
+/// How much of a file to send at once.
+const PIECE: usize = 64 * 1024;
+
+/// What an upload has to find on the server. It fails otherwise, instead of overwriting what someone
+/// else has put there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expected {
+    /// Nothing has the name yet.
+    Nothing,
+    /// The version with this `ETag`.
+    Version(String),
+    /// Whatever it is, a missing file too.
+    Anything,
+}
+
+impl Expected {
+    /// The version with `etag`. Without one anything goes, and so it does with a weak one, which never
+    /// satisfies an `If-Match` (RFC 9110, 13.1.1).
+    pub fn version(etag: Option<&str>) -> Self {
+        let strong = etag.filter(|etag| !etag.starts_with("W/"));
+        strong.map_or(Self::Anything, |etag| Self::Version(etag.to_owned()))
+    }
+}
+
+/// Where the server put an upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// Its path. For a new file this can be another than asked for: the server chooses the name.
+    pub path: StoragePath,
+    /// The `ETag` of the new version, if the server says.
+    pub etag: Option<String>,
+}
+
+/// What a new resource holds.
+#[derive(Clone, Copy)]
+enum New<'a> {
+    Directory,
+    File {
+        source: &'a Path,
+        media_type: &'a str,
+    },
+}
+
+impl Storage {
+    /// Uploads the local file `source`, which must not change meanwhile, to the file at `path`. A
+    /// missing one is created.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Exists`] and [`ErrorKind::Changed`] if the server does not have what is
+    /// `expected`.
+    pub async fn upload(
+        &self,
+        path: &StoragePath,
+        source: &Path,
+        media_type: &str,
+        expected: &Expected,
+    ) -> Result<Stored> {
+        if *expected == Expected::Nothing {
+            // The server would not refuse a name that is taken, but choose another. So look, and at
+            // a recent listing rather than at what was once found there.
+            if self.member(path).await?.is_some() {
+                return Err(exists(path));
+            }
+            return self.create(path, New::File { source, media_type }).await;
+        }
+        // Twice, as the file can have been replaced by another with its name.
+        for _ in 0..2 {
+            let Some(url) = self.url_of(path).await? else {
+                break;
+            };
+            match self.replace(path, &url, source, media_type, expected).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => self.tree.forget(path),
+                result => return result,
+            }
+            if *expected != Expected::Anything {
+                break;
+            }
+        }
+        if *expected != Expected::Anything {
+            let message = format!("{path} was deleted on the server since it was read");
+            return Err(Error::new(ErrorKind::Changed, message));
+        }
+        self.create(path, New::File { source, media_type }).await
+    }
+
+    /// Replaces the content of the resource at `url`.
+    async fn replace(
+        &self,
+        path: &StoragePath,
+        url: &Url,
+        source: &Path,
+        media_type: &str,
+        expected: &Expected,
+    ) -> Result<Stored> {
+        let put = || async {
+            let sent = Arc::default();
+            let (body, length) = content(source, &sent).await?;
+            let mut request = self.client.update(url, body, media_type);
+            request = request.header("content-length", &length.to_string());
+            if let Expected::Version(etag) = expected {
+                request = request.if_match(etag);
+            }
+            self.while_sending("PUT", url, &sent, request.send()).await
+        };
+        let replaced = self.with_retries(|| self.with_valid_token(url, put)).await;
+        // After a failure too: the file may have been replaced, by this or by someone else.
+        self.tree.forget_listing_of(path);
+        let replaced = replaced.map_err(|e| match e.kind() {
+            ErrorKind::Changed => e.meaning(
+                ErrorKind::Changed,
+                format!("{path} was changed on the server since it was read"),
+            ),
+            _ => e,
+        })?;
+        Ok(Stored {
+            path: path.clone(),
+            etag: self.etag_after(url, replaced.etag).await,
+        })
+    }
+
+    /// Creates the directory `path`, whose path is returned. This can be another than asked for: the
+    /// server chooses the name.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Exists`] if there is something at `path`.
+    pub async fn create_directory(&self, path: &StoragePath) -> Result<StoragePath> {
+        if path.is_root() || self.member(path).await?.is_some() {
+            return Err(exists(path));
+        }
+        Ok(self.create(path, New::Directory).await?.path)
+    }
+
+    /// Creates a resource with a `POST` to the container above it. The name is only a hint to the
+    /// server, which has the last word.
+    async fn create(&self, path: &StoragePath, new: New<'_>) -> Result<Stored> {
+        let Some((parent, name)) = path.split() else {
+            return Err(exists(path));
+        };
+        let container = &self.container_url(&parent).await?;
+        let post = || async {
+            let sent = Arc::default();
+            let request = match new {
+                New::Directory => self.client.create_container(container),
+                New::File { source, media_type } => {
+                    let (body, length) = content(source, &sent).await?;
+                    let request = self.client.create(container, body, media_type);
+                    request.header("content-length", &length.to_string())
+                }
+            };
+            let answer = request.slug(name).send();
+            self.while_sending("POST", container, &sent, answer).await
+        };
+        let post = || self.with_valid_token(container, post);
+        let created = self.retrying(Twice::Harmful, post).await;
+        // After a failure too: if only the answer was lost, the resource exists now.
+        self.tree.forget(path);
+        let created = match created {
+            Ok(created) => Ok(created),
+            // It was created, but the answer does not say where.
+            Err(e) if matches!(e.request(), Some(RequestError::Protocol(_))) => Err(e),
+            Err(e) => {
+                return Err(match e.kind() {
+                    ErrorKind::Conflict => exists(path),
+                    ErrorKind::NotFound => {
+                        self.tree.forget(&parent);
+                        e.meaning(ErrorKind::NotFound, format!("no such directory: {parent}"))
+                    }
+                    _ => e,
+                });
+            }
+        };
+        let is_directory = matches!(new, New::Directory);
+        let (url, etag) = match created {
+            Ok(created) if self.is_ours(&created.location) => {
+                (created.location, created.metadata.etag)
+            }
+            unknown => {
+                // Not followed to another origin, where requests would take the credentials along.
+                let Some(member) = self.member(path).await.unwrap_or_default() else {
+                    return match unknown {
+                        Err(e) if is_directory => Err(e),
+                        _ => {
+                            warn!("The server does not say where in the storage it put {path}");
+                            Ok(Stored {
+                                path: path.clone(),
+                                etag: None,
+                            })
+                        }
+                    };
+                };
+                (member.url, None)
+            }
+        };
+        let chosen = name_of(&url).and_then(|name| parent.child(&name).ok());
+        let chosen = chosen.unwrap_or_else(|| path.clone());
+        if chosen != *path {
+            warn!("The server chose another name for {path}: {chosen}");
+        }
+        self.tree.place(&chosen, url.clone(), is_directory);
+        Ok(Stored {
+            path: chosen,
+            etag: if is_directory {
+                None
+            } else {
+                self.etag_after(&url, etag).await
+            },
+        })
+    }
+
+    /// The `ETag` after a change, which the answer has to state for a `GET` or `HEAD` only. Without it
+    /// the next change could not be made conditional.
+    async fn etag_after(&self, url: &Url, stated: Option<String>) -> Option<String> {
+        if stated.is_some() {
+            return stated;
+        }
+        match self.head(url).await {
+            Ok(found) => found.etag,
+            Err(e) => {
+                debug!("The new ETag of {url} is unknown: {e}");
+                None
+            }
+        }
+    }
+
+    /// Deletes the file or the empty directory at `path`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::NotEmpty`] if a directory has members. The server may know of some that it does
+    /// not list, since this user has no access to them.
+    pub async fn delete(&self, path: &StoragePath, directory: bool) -> Result<()> {
+        if path.is_root() {
+            let message = "the root of the storage cannot be deleted";
+            return Err(Error::new(ErrorKind::Forbidden, message));
+        }
+        let Some(url) = self.url_of(path).await? else {
+            let message = format!("no such file or directory: {path}");
+            return Err(Error::new(ErrorKind::NotFound, message));
+        };
+        let delete = || self.within("DELETE", &url, self.client.delete(&url).send());
+        match self.with_retries(delete).await {
+            // That it is gone was the point, whoever did it. (LWS also lets a server say it this way.)
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::Conflict && directory => {
+                return Err(e.meaning(ErrorKind::NotEmpty, format!("{path} is not empty")));
+            }
+            result => result?,
+        }
+        self.tree.forget(path);
+        Ok(())
+    }
+
+    /// Makes a request with a streamed body, and once more if its token was refused and there is
+    /// another. With a body it can send again, `lws-client` does that itself.
+    async fn with_valid_token<T, F, A>(&self, url: &Url, mut attempt: F) -> Result<T>
+    where
+        F: FnMut() -> A,
+        A: Future<Output = Result<T>>,
+    {
+        match attempt().await {
+            Err(e) if self.authenticated && is_unauthorized(&e) => {
+                // This one is refused too, and then sent again with a new token, which is kept.
+                match self.head(url).await {
+                    Ok(_) => attempt().await,
+                    Err(_) => Err(e),
+                }
+            }
+            result => result,
+        }
+    }
+}
+
+fn is_unauthorized(error: &Error) -> bool {
+    matches!(error.request(), Some(RequestError::Unauthorized(_)))
+}
+
+fn exists(path: &StoragePath) -> Error {
+    let message = format!("there is something at {path} already");
+    Error::new(ErrorKind::Exists, message)
+}
+
+/// The content of the local file `source` as a request's body, and its length. Each piece sent is
+/// counted in `sent`.
+async fn content(source: &Path, sent: &Arc<AtomicU64>) -> Result<(Body, u64)> {
+    let failed = |e: io::Error| Error::local("cannot read the local copy to upload", &e);
+    let file = File::open(source).await.map_err(failed)?;
+    let length = file.metadata().await.map_err(failed)?.len();
+    let pieces = stream::try_unfold((file, sent.clone()), |(mut file, sent)| async move {
+        let mut piece = BytesMut::with_capacity(PIECE);
+        let read = file.read_buf(&mut piece).await?;
+        sent.fetch_add(1, Ordering::Relaxed);
+        Ok::<_, io::Error>((read > 0).then(|| (piece.freeze(), (file, sent))))
+    });
+    let body = reqwest::Body::wrap_stream(pieces);
+    Ok((Body::from_reqwest(body), length))
+}

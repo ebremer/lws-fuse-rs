@@ -1,6 +1,7 @@
 //! Linux and macOS, through FUSE.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use fuser::Errno;
 use lws_fuse_core::ErrorKind;
@@ -24,7 +25,11 @@ impl Mount {
 }
 
 /// Mounts `vfs` at `mount_point`.
-pub fn mount(_vfs: Vfs, _runtime: Handle, _mount_point: &str) -> Result<Mount, Box<dyn Error>> {
+pub fn mount(
+    _vfs: Arc<Vfs>,
+    _runtime: Handle,
+    _mount_point: &str,
+) -> Result<Mount, Box<dyn Error>> {
     Err("mounting on this system is not implemented yet; see Phase 5 in TODO.md".into())
 }
 

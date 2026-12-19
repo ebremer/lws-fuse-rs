@@ -8,14 +8,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lws_fuse_core::vfs::{File, Info, Vfs};
+use lws_fuse_core::vfs::{File, Info, Position, Vfs};
 use lws_fuse_core::{Result, StoragePath};
 use tokio::runtime::Handle;
 use winfsp_wrs::{
-    CreateFileInfo, CreateOptions, DirInfo, FileAccessRights, FileAttributes, FileInfo,
-    FileSystemInterface, NTSTATUS, PSecurityDescriptor, STATUS_END_OF_FILE, STATUS_INTERNAL_ERROR,
-    STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_INVALID,
-    SecurityDescriptor, U16CStr, U16CString, U16String, VolumeInfo,
+    CleanupFlags, CreateFileInfo, CreateOptions, DirInfo, FileAccessRights, FileAttributes,
+    FileContextKind, FileContextMode, FileInfo, FileSystemInterface, NTSTATUS, PSecurityDescriptor,
+    STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_INTERNAL_ERROR, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_SAME_DEVICE, STATUS_OBJECT_NAME_INVALID, SecurityDescriptor, U16CStr, U16CString,
+    U16String, VolumeInfo, WriteMode,
 };
 
 use super::names;
@@ -30,7 +31,7 @@ const CLUSTER: u64 = 4096;
 const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
 pub struct FileSystem {
-    pub vfs: Vfs,
+    pub vfs: Arc<Vfs>,
     pub runtime: Handle,
     pub security: SecurityDescriptor,
     /// What Explorer calls the drive.
@@ -38,19 +39,77 @@ pub struct FileSystem {
 }
 
 /// An open file or directory.
-pub struct Open {
-    path: StoragePath,
-    kind: Kind,
+pub enum Open {
+    File(File),
+    Directory {
+        path: StoragePath,
+        /// Its entries, since the last time they were read from the beginning.
+        entries: Mutex<Arc<Vec<Shown>>>,
+    },
 }
 
-enum Kind {
-    File(File),
-    /// Its entries, since the last time they were read from the beginning.
-    Directory(Mutex<Arc<Vec<Shown>>>),
+impl Open {
+    fn directory(path: StoragePath) -> Self {
+        Self::Directory {
+            path,
+            entries: Mutex::default(),
+        }
+    }
+
+    fn path(&self) -> StoragePath {
+        match self {
+            Self::File(file) => file.path(),
+            Self::Directory { path, .. } => path.clone(),
+        }
+    }
+
+    fn file(&self) -> Result<&File, NTSTATUS> {
+        match self {
+            Self::File(file) => Ok(file),
+            Self::Directory { .. } => Err(STATUS_INVALID_PARAMETER),
+        }
+    }
+}
+
+/// What WinFsp keeps for each open file or directory. It comes back without one to flush the whole
+/// volume, which the context that `winfsp_wrs` has for an `Arc` does not expect.
+pub struct Context(Option<Arc<Open>>);
+
+impl Context {
+    fn new(open: Open) -> Self {
+        Self(Some(Arc::new(open)))
+    }
+
+    fn open(&self) -> Result<&Open, NTSTATUS> {
+        self.0.as_deref().ok_or(STATUS_INVALID_PARAMETER)
+    }
+}
+
+impl FileContextKind for Context {
+    const MODE: FileContextMode = <Arc<Open> as FileContextKind>::MODE;
+
+    unsafe fn write(self, out: *mut *mut std::ffi::c_void) {
+        match self.0 {
+            // SAFETY: the same call, which the caller has made sure is right.
+            Some(open) => unsafe { open.write(out) },
+            // SAFETY: the caller passes a valid pointer to write to.
+            None => unsafe { out.write(std::ptr::null_mut()) },
+        }
+    }
+
+    unsafe fn access(raw: *mut std::ffi::c_void) -> Self {
+        // SAFETY: a pointer that is not null is one that `write` wrote.
+        Self((!raw.is_null()).then(|| unsafe { Arc::access(raw) }))
+    }
+
+    unsafe fn access_for_close(raw: *mut std::ffi::c_void) -> Self {
+        // SAFETY: as above, and WinFsp does not use it any more.
+        Self((!raw.is_null()).then(|| unsafe { Arc::access_for_close(raw) }))
+    }
 }
 
 /// An entry as Windows shows it.
-struct Shown {
+pub struct Shown {
     name: U16CString,
     info: FileInfo,
 }
@@ -72,6 +131,17 @@ impl FileSystem {
     fn stat(&self, operation: &str, path: &StoragePath) -> Result<FileInfo, NTSTATUS> {
         let info = self.run(operation, path, self.vfs.stat(path))?;
         Ok(file_info(path, &info))
+    }
+
+    fn info(&self, open: &Open) -> Result<FileInfo, NTSTATUS> {
+        let path = open.path();
+        match open {
+            Open::File(file) => {
+                let info = self.run("look at", &path, self.vfs.info(file))?;
+                Ok(file_info(&path, &info))
+            }
+            Open::Directory { path, .. } => self.stat("look at", path),
+        }
     }
 
     fn entries(&self, path: &StoragePath) -> Result<Vec<Shown>, NTSTATUS> {
@@ -138,7 +208,7 @@ fn ticks(time: SystemTime) -> u64 {
 }
 
 impl FileSystemInterface for FileSystem {
-    type FileContext = Arc<Open>;
+    type FileContext = Context;
 
     const GET_VOLUME_INFO_DEFINED: bool = true;
     fn get_volume_info(&self) -> Result<VolumeInfo, NTSTATUS> {
@@ -159,7 +229,7 @@ impl FileSystemInterface for FileSystem {
 
     /// Without this, Windows shows that everyone has access.
     const GET_SECURITY_DEFINED: bool = true;
-    fn get_security(&self, _open: Arc<Open>) -> Result<PSecurityDescriptor, NTSTATUS> {
+    fn get_security(&self, _context: Context) -> Result<PSecurityDescriptor, NTSTATUS> {
         Ok(self.security.as_ptr())
     }
 
@@ -169,52 +239,97 @@ impl FileSystemInterface for FileSystem {
         path: &U16CStr,
         _options: CreateOptions,
         _access: FileAccessRights,
-    ) -> Result<(Arc<Open>, FileInfo), NTSTATUS> {
+    ) -> Result<(Context, FileInfo), NTSTATUS> {
         guarded("open a file", || {
             let path = storage_path(path)?;
             let info = self.stat("open", &path)?;
-            let kind = if info.file_attributes().is(FileAttributes::DIRECTORY) {
-                Kind::Directory(Mutex::default())
+            let open = if info.file_attributes().is(FileAttributes::DIRECTORY) {
+                Open::directory(path)
             } else {
-                Kind::File(self.vfs.open(path.clone()))
+                Open::File(self.vfs.open(path))
             };
-            Ok((Arc::new(Open { path, kind }), info))
+            Ok((Context::new(open), info))
         })
     }
 
-    // Without these two WinFsp refuses to open anything, on a read-only volume too.
     const CREATE_DEFINED: bool = true;
     fn create(
         &self,
-        _path: &U16CStr,
-        _info: CreateFileInfo,
+        path: &U16CStr,
+        info: CreateFileInfo,
         _security: SecurityDescriptor,
-    ) -> Result<(Arc<Open>, FileInfo), NTSTATUS> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED)
+    ) -> Result<(Context, FileInfo), NTSTATUS> {
+        guarded("create a file", || {
+            let path = storage_path(path)?;
+            let open = if info.create_options.is(CreateOptions::FILE_DIRECTORY_FILE) {
+                Open::directory(self.run("create", &path, self.vfs.create_dir(&path))?)
+            } else {
+                Open::File(self.run("create", &path, self.vfs.create(path.clone()))?)
+            };
+            let info = self.info(&open)?;
+            Ok((Context::new(open), info))
+        })
     }
 
+    /// Clears a file that is replaced as a whole.
     const OVERWRITE_DEFINED: bool = true;
     fn overwrite(
         &self,
-        _open: Arc<Open>,
+        context: Context,
         _attributes: FileAttributes,
         _replace_attributes: bool,
         _allocation_size: u64,
     ) -> Result<FileInfo, NTSTATUS> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED)
+        guarded("overwrite a file", || {
+            let open = context.open()?;
+            let cleared = self.vfs.resize(open.file()?, 0);
+            self.run("overwrite", &open.path(), cleared)?;
+            self.info(open)
+        })
     }
 
+    /// Called when a program closes a file, and waits for that. Nothing that fails here can be
+    /// reported to the program.
+    const CLEANUP_DEFINED: bool = true;
+    fn cleanup(&self, context: Context, _path: Option<&U16CStr>, flags: CleanupFlags) {
+        let _ = guarded("close a file", || {
+            let open = context.open()?;
+            if flags.is(CleanupFlags::DELETE) {
+                let path = open.path();
+                let deleted = self.runtime.block_on(async {
+                    match open {
+                        Open::File(_) => self.vfs.remove_file(&path).await,
+                        Open::Directory { .. } => self.vfs.remove_dir(&path).await,
+                    }
+                });
+                if let Err(e) = deleted {
+                    tracing::warn!("{path} was to be deleted, but is still there: {e}");
+                }
+            }
+            if let Open::File(file) = open {
+                let _ = self.runtime.block_on(self.vfs.close(file)); // which logs a failure
+            }
+            Ok(())
+        });
+    }
+
+    /// Called once Windows does not need the file any more, which can be much later.
     const CLOSE_DEFINED: bool = true;
-    fn close(&self, _open: Arc<Open>) {}
+    fn close(&self, context: Context) {
+        let _ = guarded("close a file", || {
+            if let Open::File(file) = context.open()? {
+                let _ = self.runtime.block_on(self.vfs.close(file));
+            }
+            Ok(())
+        });
+    }
 
     const READ_DEFINED: bool = true;
-    fn read(&self, open: Arc<Open>, buffer: &mut [u8], offset: u64) -> Result<usize, NTSTATUS> {
+    fn read(&self, context: Context, buffer: &mut [u8], offset: u64) -> Result<usize, NTSTATUS> {
         guarded("read a file", || {
-            let Kind::File(file) = &open.kind else {
-                return Err(STATUS_INVALID_PARAMETER);
-            };
-            let read = self.vfs.read(file, offset, buffer.len());
-            let data = self.run("read", &open.path, read)?;
+            let open = context.open()?;
+            let read = self.vfs.read(open.file()?, offset, buffer.len());
+            let data = self.run("read", &open.path(), read)?;
             if data.is_empty() && !buffer.is_empty() {
                 return Err(STATUS_END_OF_FILE);
             }
@@ -223,25 +338,119 @@ impl FileSystemInterface for FileSystem {
         })
     }
 
+    const WRITE_DEFINED: bool = true;
+    fn write(
+        &self,
+        context: Context,
+        data: &[u8],
+        mode: WriteMode,
+    ) -> Result<(usize, FileInfo), NTSTATUS> {
+        guarded("write to a file", || {
+            let open = context.open()?;
+            let position = match mode {
+                WriteMode::Normal { offset } => Position::At(offset),
+                WriteMode::ConstrainedIO { offset } => Position::Within(offset),
+                WriteMode::WriteToEOF => Position::End,
+            };
+            let write = Vfs::write(&self.vfs, open.file()?, position, data);
+            let written = self.run("write to", &open.path(), write)?;
+            Ok((written, self.info(open)?))
+        })
+    }
+
+    /// Uploads changes at once, for a program that wants to be sure. Unlike when it closes the file, it
+    /// learns whether that succeeded.
+    const FLUSH_DEFINED: bool = true;
+    fn flush(&self, context: Context) -> Result<FileInfo, NTSTATUS> {
+        guarded("flush a file", || {
+            let Ok(open) = context.open() else {
+                let root = StoragePath::root();
+                self.run("flush", &root, self.vfs.sync_all())?;
+                return Ok(FileInfo::default());
+            };
+            if let Open::File(file) = open {
+                self.run("flush", &open.path(), self.vfs.sync(file))?;
+            }
+            self.info(open)
+        })
+    }
+
     const GET_FILE_INFO_DEFINED: bool = true;
-    fn get_file_info(&self, open: Arc<Open>) -> Result<FileInfo, NTSTATUS> {
-        guarded("look at a file", || self.stat("look at", &open.path))
+    fn get_file_info(&self, context: Context) -> Result<FileInfo, NTSTATUS> {
+        guarded("look at a file", || self.info(context.open()?))
+    }
+
+    /// Would change dates and attributes, which a storage does not let anybody do. Programs that copy a
+    /// file take an error for a failed copy, so there is none.
+    const SET_BASIC_INFO_DEFINED: bool = true;
+    fn set_basic_info(
+        &self,
+        context: Context,
+        _attributes: FileAttributes,
+        _created: u64,
+        _accessed: u64,
+        _written: u64,
+        _changed: u64,
+    ) -> Result<FileInfo, NTSTATUS> {
+        self.get_file_info(context)
+    }
+
+    const SET_FILE_SIZE_DEFINED: bool = true;
+    fn set_file_size(
+        &self,
+        context: Context,
+        size: u64,
+        is_allocation: bool,
+    ) -> Result<FileInfo, NTSTATUS> {
+        guarded("resize a file", || {
+            let open = context.open()?;
+            // To reserve more space than the file takes changes nothing about it. With less it is cut
+            // off.
+            if !is_allocation || size < self.info(open)?.file_size() {
+                let resized = self.vfs.resize(open.file()?, size);
+                self.run("resize", &open.path(), resized)?;
+            }
+            self.info(open)
+        })
+    }
+
+    /// Asked before something is deleted, which `cleanup` then does.
+    const CAN_DELETE_DEFINED: bool = true;
+    fn can_delete(&self, context: Context, _path: &U16CStr) -> Result<(), NTSTATUS> {
+        guarded("delete a file", || match context.open()? {
+            Open::Directory { path, .. } if path.is_root() => Err(STATUS_ACCESS_DENIED),
+            Open::Directory { path, .. } => self.run("delete", path, self.vfs.check_empty(path)),
+            Open::File(_) => Ok(()),
+        })
+    }
+
+    /// Not implemented yet (Phase 6 in `TODO.md`). Told that the new name is on another drive, many
+    /// programs copy the file and delete the original instead.
+    const RENAME_DEFINED: bool = true;
+    fn rename(
+        &self,
+        _context: Context,
+        _path: &U16CStr,
+        _new_path: &U16CStr,
+        _replace: bool,
+    ) -> Result<(), NTSTATUS> {
+        Err(STATUS_NOT_SAME_DEVICE)
     }
 
     const READ_DIRECTORY_DEFINED: bool = true;
     fn read_directory(
         &self,
-        open: Arc<Open>,
+        context: Context,
         marker: Option<&U16CStr>,
         mut add: impl FnMut(DirInfo) -> bool,
     ) -> Result<(), NTSTATUS> {
         guarded("list a directory", || {
-            let Kind::Directory(entries) = &open.kind else {
+            let Open::Directory { path, entries } = context.open()? else {
                 return Err(STATUS_INVALID_PARAMETER);
             };
             // Windows reads a directory in several calls, each going on after the entry `marker`.
             if marker.is_none() {
-                let fresh = Arc::new(self.entries(&open.path)?);
+                let fresh = Arc::new(self.entries(path)?);
                 *entries.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
             }
             let entries = entries.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -258,10 +467,10 @@ impl FileSystemInterface for FileSystem {
 
     /// Looks for one name, which programs do a lot, without listing the directory.
     const GET_DIR_INFO_BY_NAME_DEFINED: bool = true;
-    fn get_dir_info_by_name(&self, open: Arc<Open>, name: &U16CStr) -> Result<FileInfo, NTSTATUS> {
+    fn get_dir_info_by_name(&self, context: Context, name: &U16CStr) -> Result<FileInfo, NTSTATUS> {
         guarded("look for a file", || {
             let name = name.to_string().map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-            let path = open.path.child(&names::from_windows(&name));
+            let path = context.open()?.path().child(&names::from_windows(&name));
             self.stat("look for", &path.map_err(|_| STATUS_OBJECT_NAME_INVALID)?)
         })
     }

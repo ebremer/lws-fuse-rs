@@ -1,6 +1,8 @@
 //! Sending requests: time limits, and another attempt after a passing failure.
 
 use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -11,12 +13,31 @@ use tracing::debug;
 use super::Storage;
 use crate::{Error, ErrorKind, Result};
 
+/// What sending a request twice would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Twice {
+    /// The same as sending it once.
+    Harmless,
+    /// Something more, such as creating another resource.
+    Harmful,
+}
+
 impl Storage {
     /// Repeats `attempt` while it fails in a way that may pass: a `429` or `503`, after as long as
     /// the server asks or else a short wait, or a lost connection. A server that does not answer in
     /// time is not asked again, since whoever waits for the answer has waited long enough. Only for
     /// requests that can be repeated without harm.
-    pub(super) async fn with_retries<T, F, A>(&self, mut attempt: F) -> Result<T>
+    pub(super) async fn with_retries<T, F, A>(&self, attempt: F) -> Result<T>
+    where
+        F: FnMut() -> A,
+        A: Future<Output = Result<T>>,
+    {
+        self.retrying(Twice::Harmless, attempt).await
+    }
+
+    /// As [`with_retries`](Self::with_retries), for any request. One that would do harm twice is only
+    /// repeated if the server has certainly not acted on it.
+    pub(super) async fn retrying<T, F, A>(&self, twice: Twice, mut attempt: F) -> Result<T>
     where
         F: FnMut() -> A,
         A: Future<Output = Result<T>>,
@@ -27,7 +48,7 @@ impl Storage {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            let wait = self.wait_after(&error, made);
+            let wait = self.wait_after(&error, twice, made);
             let Some(wait) = wait.filter(|_| made < self.options.attempts) else {
                 return Err(error);
             };
@@ -38,11 +59,16 @@ impl Storage {
     }
 
     /// How long to wait after `error`, the failure of attempt number `made`; `None` if trying again
-    /// is no use.
-    fn wait_after(&self, error: &Error, made: u32) -> Option<Duration> {
+    /// is no use, or could do harm.
+    fn wait_after(&self, error: &Error, twice: Twice, made: u32) -> Option<Duration> {
         let backoff = self.options.backoff * 2u32.saturating_pow(made - 1);
         let wait = match error.request()? {
-            lws_client::Error::Transport(e) if !e.is_timeout() && !e.is_builder() => backoff,
+            lws_client::Error::Transport(e) if !e.is_timeout() && !e.is_builder() => {
+                if twice == Twice::Harmful && !e.is_connect() {
+                    return None; // the answer may have been lost, rather than the request
+                }
+                backoff
+            }
             e => {
                 let http = e.http_error()?;
                 if !matches!(http.status.as_u16(), 429 | 503) {
@@ -55,18 +81,37 @@ impl Storage {
     }
 
     /// Waits for one step of a request, for as long as the server may take.
-    async fn within<T>(
+    pub(super) async fn within<T>(
         &self,
         method: &str,
         url: &Url,
         step: impl Future<Output = lws_client::Result<T>>,
     ) -> Result<T> {
-        match tokio::time::timeout(self.options.timeout, step).await {
-            Ok(result) => Ok(result?),
-            Err(_) => {
-                let message = format!("{method} {url}: no answer in {:?}", self.options.timeout);
-                Err(Error::new(ErrorKind::Io, message))
+        self.while_sending(method, url, &AtomicU64::new(0), step)
+            .await
+    }
+
+    /// Waits for the answer to a request with a body, of which `sent` pieces have been sent. Sending
+    /// may take any time in all, as long as it goes on.
+    pub(super) async fn while_sending<T>(
+        &self,
+        method: &str,
+        url: &Url,
+        sent: &AtomicU64,
+        step: impl Future<Output = lws_client::Result<T>>,
+    ) -> Result<T> {
+        let mut step = pin!(step);
+        let mut before = sent.load(Ordering::Relaxed);
+        loop {
+            if let Ok(result) = tokio::time::timeout(self.options.timeout, &mut step).await {
+                return Ok(result?);
             }
+            let now = sent.load(Ordering::Relaxed);
+            if now == before {
+                let message = format!("{method} {url}: no answer in {:?}", self.options.timeout);
+                return Err(Error::new(ErrorKind::Io, message));
+            }
+            before = now;
         }
     }
 

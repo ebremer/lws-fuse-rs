@@ -92,7 +92,7 @@ impl Tree {
 
     /// Forgets `path` and everything below it, and the listing it is in. A listing still under way
     /// is forgotten too: those who wait for it get it, but nobody after them.
-    fn forget(&self, path: &StoragePath) {
+    pub(super) fn forget(&self, path: &StoragePath) {
         let mut nodes = self.nodes();
         let below = nodes.iter().map(|(p, _)| p).filter(|p| path.contains(p));
         for p in below.cloned().collect::<Vec<_>>() {
@@ -102,6 +102,20 @@ impl Tree {
         let parent = path.split().map(|(parent, _)| parent);
         let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         listings.retain(|p, _| !path.contains(p) && Some(p) != parent.as_ref());
+    }
+
+    /// Forgets the listing that `path` is in, after a change to its attributes.
+    pub(super) fn forget_listing_of(&self, path: &StoragePath) {
+        if let Some((parent, _)) = path.split() {
+            let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+            listings.remove(&parent);
+        }
+    }
+
+    /// Notes that the resource at `url` is now at `path`, instead of what was there.
+    pub(super) fn place(&self, path: &StoragePath, url: Url, container: bool) {
+        self.forget(path);
+        self.nodes().put(path.clone(), Node { url, container });
     }
 }
 
@@ -260,7 +274,7 @@ impl Storage {
         Ok(self.node(path).await?.map(|node| node.url))
     }
 
-    async fn container_url(&self, path: &StoragePath) -> Result<Url> {
+    pub(super) async fn container_url(&self, path: &StoragePath) -> Result<Url> {
         match self.node(path).await? {
             Some(node) if node.container => Ok(node.url),
             _ => Err(Error::new(

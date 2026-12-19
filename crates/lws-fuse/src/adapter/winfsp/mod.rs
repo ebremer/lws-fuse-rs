@@ -6,6 +6,7 @@ mod security;
 
 use std::error::Error;
 use std::path::Path;
+use std::sync::Arc;
 use std::{fmt, io};
 
 use lws_client::Url;
@@ -40,7 +41,7 @@ impl Mount {
 
 /// Mounts `vfs` at `mount_point`: a drive letter that is free, or a directory that does not exist yet.
 /// Its work is done on `runtime`, which must outlive the mount.
-pub fn mount(vfs: Vfs, runtime: Handle, mount_point: &str) -> Result<Mount, Box<dyn Error>> {
+pub fn mount(vfs: Arc<Vfs>, runtime: Handle, mount_point: &str) -> Result<Mount, Box<dyn Error>> {
     // Not within the log message, which is only put together if it is logged.
     let version = load_driver()?;
     tracing::debug!("Found WinFsp {version}");
@@ -57,7 +58,6 @@ pub fn mount(vfs: Vfs, runtime: Handle, mount_point: &str) -> Result<Mount, Box<
         .set_case_sensitive_search(true) // as URLs are
         .set_case_preserved_names(true)
         .set_unicode_on_disk(true)
-        .set_read_only_volume(true)
         .set_pass_query_directory_filename(true)
         .set_sector_size(4096)
         .set_sectors_per_allocation_unit(1)

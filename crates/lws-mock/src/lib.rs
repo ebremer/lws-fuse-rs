@@ -5,11 +5,12 @@
 //! - every `GET` and `HEAD` carries an `ETag`, and `Link` headers for `type`, `up`, `linkset` and the
 //!   storage;
 //! - a data resource is served whole or by `Range`;
+//! - `POST` to a container creates a resource in it, named after the `Slug`; `PUT` only replaces the
+//!   content of an existing one, and honors `If-Match`; `DELETE` refuses a container with members;
 //! - `/storage` is the storage description, whose `StorageRoot` is `/alice/`.
 //!
-//! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. It only serves what
-//! is put into it, for now: writing comes with `P4`, moving with `P6` and authorization with `P7` of
-//! `TODO.md`.
+//! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. Moving comes with
+//! `P6` and authorization with `P7` of `TODO.md`.
 //!
 //! Containment is kept apart from the URIs, as in LWS: see [`MockServer::add`].
 
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use hyper::service::service_fn;
@@ -32,6 +33,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 /// The path of the storage's root container.
 pub const ROOT: &str = "/alice/";
+
+/// When everything that was not written over HTTP was last modified: 1 January 2025.
+const NEW_YEAR: Duration = Duration::from_secs(1_735_689_600);
 
 /// How the server behaves. The default is a server of the current drafts.
 #[derive(Debug, Clone)]
@@ -73,6 +77,29 @@ pub struct Settings {
     pub description_root: Option<String>,
     /// The `conformsTo` of the description's `StorageRoot`.
     pub root_conforms_to: Value,
+    /// Give created resources URIs that do not mirror the hierarchy: `/id/<number>/<name>`.
+    pub flat_ids: bool,
+    /// Choose another name than the `Slug` for a created resource: `<slug>-srv`.
+    pub rename_on_create: bool,
+    /// Leave the `Location` out of the answer to a `POST`.
+    pub omit_location: bool,
+    /// Put this origin in front of the `Location` of created resources.
+    pub location_origin: Option<String>,
+    /// Send an `ETag` on answers to `POST` and `PUT`; LWS only requires one on `GET` and `HEAD`.
+    pub etag_on_writes: bool,
+    /// Answer every `POST` and `PUT` with this status, and store nothing.
+    pub write_status: Option<u16>,
+    /// Answer every `DELETE` with this status, and delete nothing.
+    pub delete_status: Option<u16>,
+    /// Refuse a `POST` to the container at this path with `405`.
+    pub refuse_post_to: Option<String>,
+    /// Delete a container with everything in it, even if not asked to with `Depth: infinity`. The
+    /// specification forbids that.
+    pub delete_members_too: bool,
+    /// Refuse a request whose body has no `Content-Length` with `411`, as some servers do.
+    pub length_required: bool,
+    /// Wait this long after each piece of a request's body.
+    pub read_pause: Duration,
     /// Print each request to stdout.
     pub verbose: bool,
 }
@@ -96,6 +123,17 @@ impl Default for Settings {
             trickle: None,
             description_root: None,
             root_conforms_to: json!(["https://www.w3.org/TR/lws10-core/"]),
+            flat_ids: false,
+            rename_on_create: false,
+            omit_location: false,
+            location_origin: None,
+            etag_on_writes: true,
+            write_status: None,
+            delete_status: None,
+            refuse_post_to: None,
+            delete_members_too: false,
+            length_required: false,
+            read_pause: Duration::ZERO,
             verbose: false,
         }
     }
@@ -108,11 +146,11 @@ pub enum Failure {
     Status(u16),
     /// This status, with this `Retry-After`.
     RetryAfter(u16, String),
-    /// The connection is closed without an answer.
+    /// The connection is closed without an answer, after the request was carried out.
     Disconnect,
     /// The connection is closed halfway through the body.
     CutBody,
-    /// The answer never comes.
+    /// The request's body is not read, and the answer never comes.
     Stall,
     /// The body stops halfway, with the connection left open.
     StallBody,
@@ -127,6 +165,7 @@ struct Resource {
     data: Bytes,
     media_type: String,
     version: u64,
+    modified: SystemTime,
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +178,8 @@ struct State {
     failures: Vec<Option<Failure>>,
     requests: Vec<String>,
     versions: u64,
+    /// The paths of the resources created over HTTP.
+    created: Vec<String>,
 }
 
 /// A running server. It stops when this is dropped.
@@ -233,6 +274,7 @@ impl MockServer {
             media_type: content.as_ref().map_or("", |(_, m)| m).to_owned(),
             data: content.map(|(data, _)| data).unwrap_or_default(),
             version: state.versions,
+            modified: UNIX_EPOCH + NEW_YEAR,
         };
         state.resources.insert(path.to_owned(), resource);
     }
@@ -258,6 +300,43 @@ impl MockServer {
     /// Removes the resource at `path`.
     pub fn remove(&self, path: &str) {
         self.state().resources.remove(path);
+    }
+
+    /// Whether there is a resource at `path`.
+    pub fn exists(&self, path: &str) -> bool {
+        self.state().resources.contains_key(path)
+    }
+
+    /// The content of the data resource at `path`, if there is one.
+    pub fn content(&self, path: &str) -> Option<Bytes> {
+        let state = self.state();
+        let resource = state.resources.get(path).filter(|r| !r.container)?;
+        Some(resource.data.clone())
+    }
+
+    /// As [`content`](Self::content), as text.
+    pub fn text(&self, path: &str) -> Option<String> {
+        let content = self.content(path)?;
+        Some(String::from_utf8_lossy(&content).into_owned())
+    }
+
+    /// The media type of the data resource at `path`, if there is one.
+    pub fn media_type(&self, path: &str) -> Option<String> {
+        let state = self.state();
+        let resource = state.resources.get(path).filter(|r| !r.container)?;
+        Some(resource.media_type.clone())
+    }
+
+    /// The paths of the resources created over HTTP, in the order in which they were.
+    pub fn created(&self) -> Vec<String> {
+        self.state().created.clone()
+    }
+
+    /// How often content was sent for the resource at `path`: the `PUT`s to it, and the `POST` that
+    /// created it.
+    pub fn uploads(&self, path: &str) -> usize {
+        let created = self.created().iter().filter(|p| *p == path).count();
+        created + self.count(&format!("PUT {path}"))
     }
 
     /// Serves `body` as the listing of the container at `path`.

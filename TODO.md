@@ -9,8 +9,8 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0, 2 and 3 are done: on Windows a storage can be mounted and read. Writing (Phase 4)
-is next. CI has not run yet (P0-2).
+**Status:** Phases 0, 2, 3 and 4 are done: on Windows a storage can be mounted, read and changed, all but
+renaming (Phase 6). Linux (Phase 5) is next. CI has not run yet (P0-2).
 
 ---
 
@@ -81,7 +81,7 @@ Rules that follow from this:
 | Crate | Version now | For | Licence |
 |---|---|---|---|
 | `lws-client` | git, pinned | protocol, token exchange, ES256, `did:key` | MIT |
-| `tokio`, `reqwest` | 1.54, 0.13 | runtime; HTTP (used through `lws-client`) | MIT; MIT or Apache-2.0 |
+| `tokio`, `reqwest` | 1.54, 0.13 | runtime; HTTP (through `lws-client`; here only to stream a file) | MIT; MIT or Apache-2.0 |
 | `fuser` | 0.21 | Linux (and macOS) mounts | MIT |
 | `winfsp_wrs` | 0.4 | Windows mounts | MIT |
 | `clap`, `tracing`, `tracing-subscriber` | 4.6, 0.1, 0.3 | command line, logging | MIT (clap also Apache-2.0) |
@@ -98,7 +98,7 @@ Found by comparing its source with the Java client's.
 | # | Gap | Effect on a mount | Fix |
 |---|---|---|---|
 | G1 | Its timeout (30 s by default) covers the whole request, body included. Passing your own `reqwest` client avoids that, but turns off its per-hop redirects | Large transfers are cut off | Done here (P2-3): its limit is out of the way, ours is on silence |
-| G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Phase 1 |
+| G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Done here (P4-2): a `HEAD` has the token replaced, then the upload is sent again |
 | G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Phase 1 |
 | G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Phase 1 |
 | G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Phase 1 |
@@ -106,7 +106,7 @@ Found by comparing its source with the Java client's.
 | G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | Done (P2-3) |
 | G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | Done (P2-4) |
 | G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
-| G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | P4-3 |
+| G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | Done (P4-3) |
 | G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | P7-2 |
 
 ---
@@ -141,7 +141,8 @@ came first.*
 
 - [x] **P1-1** G1: separate connect and idle-read timeouts, with no limit on the total. *Not needed any
   more: solved here in P2-3.*
-- [ ] **P1-2** G2: a replayable file body, reopened for each attempt.
+- [x] **P1-2** G2: a replayable file body, reopened for each attempt. *Not needed any more: solved here in
+  P4-2.*
 - [ ] **P1-3** G3 and G4: don't replace a token under 10 s old; stop at `insufficient_scope`; try each
   challenge in order.
 - [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
@@ -154,14 +155,14 @@ came first.*
 
 - [x] **P2-1** `lws-mock`: port `MockLwsServer` with its switches (paging, ignored `Range`, flat URIs,
   failures) and its request log, which the tests assert on. Also runnable by hand (`cargo run -p
-  lws-mock`). *Only what reading needs: `POST`, `PUT` and `DELETE` come with Phase 4, linksets with
+  lws-mock`). *Only what reading needs: `POST`, `PUT` and `DELETE` came with Phase 4, linksets come with
   Phase 6, and `401` challenges with Phase 7, each with the tests that use it.*
 - [x] **P2-2** Paths and names. Percent-encode each segment, refuse `.`, `..` and empty ones, and never
   resolve a path as a relative reference (Java's P0-3: a folder named `x:` escaped the mount). Test
   names holding `%2e%2e` and `\`, which the `url` crate treats as `..` and `/`.
 - [x] **P2-3** Requests with retries: 3 attempts, 0.5 s then 1 s, or `Retry-After` up to 10 s. Timeouts
-  are not retried: 60 s for the answer to begin, and for each further piece of it. *`POST`, to be retried
-  only on `429`/`503`, comes with Phase 4.*
+  are not retried: 60 s for the answer to begin, and for each further piece of it. *A `POST` is
+  only repeated on `429`/`503`, or if no connection was made.*
 - [x] **P2-4** Listings: our own tolerant JSON reader (port the JSON half of `ContainerListing`),
   `rel="next"` pages on the storage's origin only, members of other origins dropped.
 - [x] **P2-5** Navigation through listings, not URI structure: path cache (100,000, LRU), listings kept
@@ -190,8 +191,8 @@ the `MoveResource` capability for Phase 6).
   large reads directly.
 - [x] **P3-3** WinFsp adapter: volume info, security descriptor, open, read, directory listing, with
   Create and Overwrite defined but refused. *Only the mounting user, the system and administrators have
-  access, or others on the computer could use this user's credentials. They may only read: WinFsp reports
-  a read-only volume as such, but does not enforce it. Phase 4 has to widen that (`security.rs`).*
+  access, or others on the computer could use this user's credentials. What they may do is up
+  to the server.*
 - [x] **P3-4** Names on Windows. Show characters Windows forbids (`: * ? " < > | \`) as U+F0xx, as
   WinFsp's own FUSE layer does, so the two clients show the same names. Leave out names over 255 UTF-16
   units: `DirInfo::from_str` panics on them. Stay case-sensitive, as the Java mount is. *A test compares the
@@ -206,22 +207,47 @@ the `MoveResource` capability for Phase 6).
 
 ### Phase 4: writing
 
-- [ ] **P4-1** Port `OpenFile`: a spooled copy per open file, shared by its handles; loaded on first
+- [x] **P4-1** Port `OpenFile`: a spooled copy per open file, shared by its handles; loaded on first
   modification, not at all after a truncate to zero; uploads send a snapshot, so a change made meanwhile
-  stays pending.
-- [ ] **P4-2** Conditional uploads: `If-Match` on a strong `ETag`; a `HEAD` for the `ETag` when a write's
-  response has none. Keep the server's media type, and guess by extension only for new files.
-- [ ] **P4-3** Create with `POST` and a `Slug` hint. Follow the name the server chose, and don't follow a
+  stays pending. *The snapshot costs nothing: the copy itself is uploaded, and only a change made
+  meanwhile has it copied first. Writing to a file that has vanished from the server is an error; the Java
+  client goes on with an empty one.*
+- [x] **P4-2** Conditional uploads: `If-Match` on a strong `ETag`; a `HEAD` for the `ETag` when a write's
+  response has none. Keep the server's media type, and guess by extension only for new files. *Streamed
+  from disk with a `Content-Length`. The time limit is on standing still, not on the whole upload.*
+- [x] **P4-3** Create with `POST` and a `Slug` hint. Follow the name the server chose, and don't follow a
   `Location` on another origin. Without a `Location`, list the parent again to find the resource.
-- [ ] **P4-4** Never lose data. A failed upload stays pending and is copied to `~/.lws/recovery/`; on a
+- [x] **P4-4** Never lose data. A failed upload stays pending and is copied to `~/.lws/recovery/`; on a
   conflict the local version goes there and the mount shows the server's. Unmounting uploads what is left.
-- [ ] **P4-5** `mkdir`, delete, `rmdir` (refused if not empty), truncate by path (held back 2 s for the
-  write that usually follows). Deleting an open file must not bring it back on close.
-- [ ] **P4-6** WinFsp: create, write, overwrite, set size, delete, flush. Upload in `Cleanup`, only for
-  handles that wrote. `Cleanup` can't report errors, so P4-4 is the only safety net on Windows.
+  *Beyond the Java client:*
+  - *An upload that failed for now is tried again by itself, after 30 s at first and 15 min at most.*
+  - *The copy is deleted once the upload has succeeded after all.*
+  - *An upload that succeeded, but whose answer was lost, is recognized, and not taken for a conflict.*
+  - *At unmount the copies are made before the uploads, as Windows may leave only seconds. A second Ctrl-C
+    ends the wait.*
+- [x] **P4-5** `mkdir`, delete, `rmdir` (refused if not empty), truncate by path (held back 2 s for the
+  write that usually follows). Deleting an open file must not bring it back on close. *Any file that is
+  empty when it is closed is held back so, which makes saving in VS Code or with `Set-Content` one upload
+  instead of two. `rmdir` looks for itself first, in case a server deletes what is in a directory too.*
+- [x] **P4-6** WinFsp: create, write, overwrite, set size, delete, flush. Upload in `Cleanup`, only for
+  handles that wrote. `Cleanup` can't report errors, so P4-4 is the only safety net on Windows. *A program
+  that flushes the file does learn of a failure. `winfsp_wrs` would crash when the whole drive is flushed,
+  so `filesystem.rs` has a context of its own. Windows cannot be told that a deletion failed either: the
+  file is simply still there, and the log says why. Until Phase 6, renaming is refused as if to another
+  drive, so that many programs copy the file instead.*
+- [x] **P4-7** Not planned: Windows Defender opens each saved file some 15 times to read its first bytes,
+  which was a request each time. The beginning of a file is now kept for 1.5 s, like its attributes: 4
+  requests for a save instead of 19.
 
 **Done when** `OpenFileTest` and the writing tests of `LWSFileSystemTest` pass against `core`, and on a
 live mount Notepad, VS Code and PowerShell can save, with one upload per save.
+
+*The tests guard this: of 70 deliberate breakages, 62 were caught at first, and all but one after the
+missing tests were added. The last one showed a WinFsp setting to be useless, which is gone.*
+
+*Checked on 2026-12-19 on `L:`, one upload per save: VS Code 1.106 itself, PowerShell, `cmd`, `robocopy`
+and Explorer's copy engine. For Notepad only the sequence of calls that the classic one makes was tried,
+not the program. The tests about renaming wait for Phase 6, and those about older drafts for Phase 8.*
 
 ### Phase 5: Linux
 
@@ -305,8 +331,8 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 
 - [ ] **Recover after a crash.** Its spool files don't say which file they belong to, so a killed process
   loses the link. Record path, `ETag` and media type beside each, and offer them at the next mount.
-- [ ] **Clear-then-write saves upload twice** (P2-R18): a short delay after close would merge them, but
-  would also delay errors and visibility.
+- [x] **Clear-then-write saves upload twice** (P2-R18): a short delay after close merges them. *Done in
+  P4-5, for empty files only, so that it delays nothing else.*
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
 - [ ] **Copies lose the linkset's links** (C-24): send them with the creating `POST`.

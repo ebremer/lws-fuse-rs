@@ -1,6 +1,7 @@
 //! Failures, tagged with a kind that the adapters translate into an errno or an NTSTATUS.
 
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 
 /// `Result` with [`Error`] as the default error type.
@@ -69,6 +70,24 @@ impl Error {
             kind,
             message: message.into(),
             source: None,
+        }
+    }
+
+    /// A failure with a file on this computer; `what` says what could not be done.
+    pub(crate) fn local(what: impl fmt::Display, error: &io::Error) -> Self {
+        let kind = match error.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => ErrorKind::NoSpace,
+            _ => ErrorKind::Io,
+        };
+        Self::new(kind, format!("{what}: {error}"))
+    }
+
+    /// The same failure, now that more is known about what it means.
+    pub(crate) fn meaning(self, kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: self.source,
         }
     }
 
@@ -170,6 +189,19 @@ mod tests {
     fn a_failure_without_an_http_answer_is_an_io_error() {
         let e = Error::from(lws_client::Error::Protocol("no Location".into()));
         assert_eq!(e.kind(), ErrorKind::Io);
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_other_local_failures() {
+        for (found, kind) in [
+            (io::ErrorKind::StorageFull, ErrorKind::NoSpace),
+            (io::ErrorKind::QuotaExceeded, ErrorKind::NoSpace),
+            (io::ErrorKind::PermissionDenied, ErrorKind::Io),
+        ] {
+            let e = Error::local("cannot write", &found.into());
+            assert_eq!(e.kind(), kind, "{e}");
+            assert!(e.to_string().starts_with("cannot write: "), "{e}");
+        }
     }
 
     #[test]
