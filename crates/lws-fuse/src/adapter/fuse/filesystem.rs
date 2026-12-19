@@ -302,6 +302,20 @@ impl Shared {
         Ok(())
     }
 
+    async fn rename(
+        &self,
+        from: (INodeNo, &OsStr),
+        to: (INodeNo, &OsStr),
+        replace: bool,
+    ) -> Result<(), Errno> {
+        let from = self.child(from.0, from.1, Errno::ENOENT)?;
+        let to = self.child(to.0, to.1, Errno::EILSEQ)?;
+        let renamed = self.vfs.rename(&from, &to, replace).await;
+        let now = renamed.map_err(failed("rename", &from))?;
+        self.inodes().renamed(&from, &now);
+        Ok(())
+    }
+
     async fn write(
         &self,
         handle: FileHandle,
@@ -537,25 +551,25 @@ impl Filesystem for FileSystem {
         });
     }
 
-    /// Not implemented yet (Phase 6 in `TODO.md`). Told that the new name is in another filesystem,
-    /// many programs copy the file and delete the original instead.
     fn rename(
         &self,
         _: &Request,
-        _parent: INodeNo,
-        _name: &OsStr,
-        _new_parent: INodeNo,
-        _new_name: &OsStr,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
         flags: RenameFlags,
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        // To exchange two files cannot be made up for in that way.
-        let exchange = flags.bits() & !NO_REPLACE != 0;
-        reply.error(if exchange {
-            Errno::EINVAL
-        } else {
-            Errno::EXDEV
+        if flags.bits() & !NO_REPLACE != 0 {
+            return reply.error(Errno::EINVAL); // to exchange two files, for one
+        }
+        let replace = flags.bits() & NO_REPLACE == 0;
+        let (shared, name, new_name) = (self.shared.clone(), name.to_owned(), new_name.to_owned());
+        self.runtime.spawn(async move {
+            let renamed = shared.rename((parent, &name), (new_parent, &new_name), replace);
+            done(reply, renamed.await);
         });
     }
 

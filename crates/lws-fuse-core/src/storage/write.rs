@@ -53,7 +53,7 @@ pub struct Stored {
 
 /// What a new resource holds.
 #[derive(Clone, Copy)]
-enum New<'a> {
+pub(crate) enum New<'a> {
     Directory,
     File {
         source: &'a Path,
@@ -151,8 +151,9 @@ impl Storage {
     }
 
     /// Creates a resource with a `POST` to the container above it. The name is only a hint to the
-    /// server, which has the last word.
-    async fn create(&self, path: &StoragePath, new: New<'_>) -> Result<Stored> {
+    /// server, which has the last word. It chooses another if there is something with this name, so this
+    /// is only for names that are certainly not taken.
+    pub(crate) async fn create(&self, path: &StoragePath, new: New<'_>) -> Result<Stored> {
         let Some((parent, name)) = path.split() else {
             return Err(exists(path));
         };
@@ -248,6 +249,23 @@ impl Storage {
     /// [`ErrorKind::NotEmpty`] if a directory has members. The server may know of some that it does
     /// not list, since this user has no access to them.
     pub async fn delete(&self, path: &StoragePath, directory: bool) -> Result<()> {
+        self.delete_if(path, directory, &Expected::Anything).await
+    }
+
+    /// Deletes the file at `path`, if it is what is `expected`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Changed`] if it has been changed since. It is certainly still there then.
+    pub async fn delete_version(&self, path: &StoragePath, expected: &Expected) -> Result<()> {
+        self.delete_if(path, false, expected).await
+    }
+
+    async fn delete_if(
+        &self,
+        path: &StoragePath,
+        directory: bool,
+        expected: &Expected,
+    ) -> Result<()> {
         if path.is_root() {
             let message = "the root of the storage cannot be deleted";
             return Err(Error::new(ErrorKind::Forbidden, message));
@@ -256,10 +274,26 @@ impl Storage {
             let message = format!("no such file or directory: {path}");
             return Err(Error::new(ErrorKind::NotFound, message));
         };
-        let delete = || self.within("DELETE", &url, self.client.delete(&url).send());
+        let delete = || {
+            let mut request = self.client.delete(&url);
+            if let Expected::Version(etag) = expected {
+                request = request.if_match(etag);
+            }
+            self.within("DELETE", &url, request.send())
+        };
         match self.with_retries(delete).await {
             // That it is gone was the point, whoever did it. (LWS also lets a server say it this way.)
             Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // So can this mean, if the answer to the first attempt was lost: what is gone has no version.
+            Err(e) if e.kind() == ErrorKind::Changed => match self.head(&url).await {
+                Err(gone) if gone.kind() == ErrorKind::NotFound => {}
+                Err(unknown) => return Err(unknown),
+                Ok(_) => {
+                    self.tree.forget_listing_of(path);
+                    let message = format!("{path} was changed on the server since it was read");
+                    return Err(e.meaning(ErrorKind::Changed, message));
+                }
+            },
             Err(e) if e.kind() == ErrorKind::Conflict && directory => {
                 return Err(e.meaning(ErrorKind::NotEmpty, format!("{path} is not empty")));
             }

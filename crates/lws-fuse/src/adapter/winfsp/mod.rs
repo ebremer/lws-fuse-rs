@@ -6,7 +6,7 @@ mod security;
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
 use lws_client::Url;
@@ -15,8 +15,9 @@ use lws_fuse_core::vfs::Vfs;
 use tokio::runtime::Handle;
 use winfsp_wrs::{
     InitError, NTSTATUS, Params, RtlNtStatusToDosError, STATUS_ACCESS_DENIED, STATUS_DEVICE_BUSY,
-    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_INVALID, STATUS_FILE_TOO_LARGE,
-    STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_NOT_SUPPORTED,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_FILE_INVALID, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_FILE_TOO_LARGE, STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR,
+    STATUS_NOT_A_DIRECTORY, STATUS_NOT_SAME_DEVICE, STATUS_NOT_SUPPORTED,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, U16CString,
     U16String, u16cstr,
 };
@@ -28,6 +29,10 @@ pub const DEFAULT_MOUNT_POINT: &str = "L:";
 /// interface and documentation say this.
 pub const NOTICE: &str = "Uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\n\
                           https://github.com/winfsp/winfsp";
+
+/// How long Windows lets an operation take, in milliseconds, before it tells the program that it has
+/// failed. WinFsp accepts no more than this.
+const LONGEST_OPERATION: u32 = 10 * 60 * 1000;
 
 /// A mounted filesystem.
 pub struct Mount(winfsp_wrs::FileSystem);
@@ -54,6 +59,7 @@ pub fn mount(vfs: Arc<Vfs>, runtime: Handle, mount_point: &str) -> Result<Mount,
     let filesystem = filesystem::FileSystem {
         label: label(vfs.storage().root()),
         security: security::private()?,
+        directories: Mutex::default(),
         vfs,
         runtime,
     };
@@ -66,7 +72,9 @@ pub fn mount(vfs: Arc<Vfs>, runtime: Handle, mount_point: &str) -> Result<Mount,
         .set_pass_query_directory_filename(true)
         .set_sector_size(4096)
         .set_sectors_per_allocation_unit(1)
-        .set_max_component_length(255);
+        .set_max_component_length(255)
+        // As long as possible, for a directory that has to be copied to be renamed.
+        .set_irp_timeout(LONGEST_OPERATION);
     let _ = params.volume_params.set_file_system_name(u16cstr!("LWS"));
     match winfsp_wrs::FileSystem::start(params, Some(&point), filesystem) {
         Ok(mounted) => Ok(Mount(mounted)),
@@ -169,6 +177,9 @@ fn ntstatus(kind: ErrorKind) -> NTSTATUS {
         // valid": the nearest Windows has to ESTALE.
         ErrorKind::Changed => STATUS_FILE_INVALID,
         ErrorKind::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        ErrorKind::IsDirectory => STATUS_FILE_IS_A_DIRECTORY,
+        ErrorKind::NotDirectory => STATUS_NOT_A_DIRECTORY,
+        ErrorKind::CrossesDevices => STATUS_NOT_SAME_DEVICE,
         ErrorKind::Invalid => STATUS_INVALID_PARAMETER,
         ErrorKind::TooLarge => STATUS_FILE_TOO_LARGE,
         ErrorKind::NoSpace => STATUS_DISK_FULL,
@@ -196,6 +207,10 @@ mod tests {
             (ErrorKind::Forbidden, io::ErrorKind::PermissionDenied),
             (ErrorKind::Exists, io::ErrorKind::AlreadyExists),
             (ErrorKind::NotEmpty, io::ErrorKind::DirectoryNotEmpty),
+            // As Windows answers to an attempt to open a directory as a file.
+            (ErrorKind::IsDirectory, io::ErrorKind::PermissionDenied),
+            (ErrorKind::NotDirectory, io::ErrorKind::NotADirectory),
+            (ErrorKind::CrossesDevices, io::ErrorKind::CrossesDevices),
             (ErrorKind::Invalid, io::ErrorKind::InvalidInput),
             (ErrorKind::TooLarge, io::ErrorKind::FileTooLarge),
             (ErrorKind::NoSpace, io::ErrorKind::StorageFull),

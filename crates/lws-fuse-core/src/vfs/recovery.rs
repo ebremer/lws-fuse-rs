@@ -11,9 +11,12 @@ use crate::StoragePath;
 
 /// The most bytes of a path to use in the name of its copy, which can have 255 on most systems.
 const LONGEST: usize = 200;
+/// What the name of a copy ends with until it is complete.
+const INCOMPLETE: &str = ".part";
 
 /// Copies the local file `content`, meant for `path` in the storage, to a new file in `directory`. Its
-/// name tells the time (in UTC) and the path.
+/// name tells the time (in UTC) and the path. It only gets that once it is complete, so that a part of it
+/// is not mistaken for all if this program is ended meanwhile.
 pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::Result<PathBuf> {
     create_private(directory)?;
     let now = SystemTime::now();
@@ -21,25 +24,32 @@ pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::
     let now = httpdate::parse_http_date(&whole_seconds).unwrap_or(now);
     let time = format_rfc3339(now).replace(['-', ':'], "");
     let mut number = 1;
-    let (copy, mut target) = loop {
+    let (copy, part, mut target) = loop {
         let name = match number {
             1 => format!("{time}-{}", flat(path)),
             _ => format!("{time}-{number}-{}", flat(path)),
         };
-        let copy = directory.join(name);
-        match private().open(&copy) {
-            Ok(file) => break (copy, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
+        let copy = directory.join(&name);
+        let part = directory.join(name + INCOMPLETE);
+        match private().open(&part) {
+            // Nobody else can complete a copy with this name now.
+            Ok(file) if !copy.exists() => break (copy, part, file),
+            Ok(file) => {
+                drop(file);
+                fs::remove_file(part)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
+        number += 1;
     };
     let copied = File::open(content).and_then(|mut content| {
         io::copy(&mut content, &mut target)?;
         target.sync_all()
     });
-    if let Err(e) = copied {
-        drop(target);
-        let _ = fs::remove_file(copy); // a part of it would be mistaken for all
+    drop(target);
+    if let Err(e) = copied.and_then(|()| fs::rename(&part, &copy)) {
+        let _ = fs::remove_file(part);
         return Err(e);
     }
     Ok(copy)
@@ -110,6 +120,35 @@ mod tests {
         let recovery = directory.path().join("recovery");
         save(&directory.path().join("missing"), &path, &recovery).unwrap_err();
         assert_eq!(fs::read_dir(&recovery).unwrap().count(), 0);
+    }
+
+    /// This program can be ended at any time, and what it leaves must not look complete if it is not.
+    #[test]
+    fn a_copy_has_its_name_only_once_it_is_complete() {
+        const SIZE: usize = 20_000_000;
+        let directory = tempfile::tempdir().unwrap();
+        let content = directory.path().join("content");
+        fs::write(&content, vec![7; SIZE]).unwrap();
+        let recovery = directory.path().join("recovery");
+        let path = StoragePath::parse("/a.bin").unwrap();
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| save(&content, &path, &recovery).unwrap());
+            let mut incomplete = 0;
+            while !saving.is_finished() {
+                for found in fs::read_dir(&recovery).into_iter().flatten().flatten() {
+                    let Ok(size) = found.metadata().map(|m| m.len()) else {
+                        continue; // it has just got its name
+                    };
+                    if found.file_name().to_string_lossy().ends_with(INCOMPLETE) {
+                        incomplete += 1;
+                    } else {
+                        assert_eq!(size, SIZE as u64);
+                    }
+                }
+            }
+            assert!(incomplete > 0, "seen on the way");
+        });
+        assert_eq!(fs::read_dir(&recovery).unwrap().count(), 1);
     }
 
     #[test]

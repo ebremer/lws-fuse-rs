@@ -184,7 +184,12 @@ impl State {
 
     /// What there is to upload, if anything.
     pub fn pending(&self) -> Option<Pending> {
-        let copy = self.copy.as_ref().filter(|_| self.is_changed())?;
+        self.snapshot().filter(|_| self.is_changed())
+    }
+
+    /// The local copy as it is now, if there is one.
+    pub fn snapshot(&self) -> Option<Pending> {
+        let copy = self.copy.as_ref()?;
         Some(Pending {
             path: self.path.clone(),
             file: copy.file.clone(),
@@ -210,6 +215,22 @@ impl State {
         self.uploaded = changes;
         self.expected = Expected::version(etag);
         self.failures = 0;
+    }
+
+    /// The `ETag` of the version that the local copy is based on, if it is known.
+    pub fn version(&self) -> Option<&str> {
+        match &self.expected {
+            Expected::Version(etag) => Some(etag),
+            _ => None,
+        }
+    }
+
+    /// Notes that the version `was` of this file has the `ETag` `is` after a rename. A local copy that is
+    /// based on another version stays so, and the server will refuse it, as it has to.
+    pub fn is_now(&mut self, was: Option<&str>, is: Option<&str>) {
+        if was.is_some() && self.version() == was {
+            self.expected = Expected::version(is);
+        }
     }
 
     /// Goes on with a `file` that holds what the server has, unless there is a copy by now.

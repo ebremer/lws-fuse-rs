@@ -83,6 +83,17 @@ impl Storage {
         Ok(Some(attributes))
     }
 
+    /// The `ETag` of the file at `path` now, if the server says.
+    pub async fn etag(&self, path: &StoragePath) -> Result<Option<String>> {
+        let Some(url) = self.url_of(path).await? else {
+            let message = format!("no such file: {path}");
+            return Err(Error::new(ErrorKind::NotFound, message));
+        };
+        let found = self.head(&url).await;
+        let found = found.inspect_err(|e| self.forget_if_missing(path, e))?;
+        Ok(found.etag)
+    }
+
     /// The size of the file at `url`, whose headers are `found`. HTTP lets a server leave out the
     /// `Content-Length` of a `HEAD`; LWS servers must support ranges, whose answers state the size.
     /// 0 if that does not help either.

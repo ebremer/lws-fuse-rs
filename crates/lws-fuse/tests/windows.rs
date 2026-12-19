@@ -137,25 +137,70 @@ async fn a_file_can_be_deleted_by_closing_it() {
     assert!(!server.requests().iter().any(|r| r.starts_with("POST")));
 }
 
-/// Renaming comes with Phase 6. Until then, programs that can are to copy the file.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_renamed_file_is_copied_by_programs_that_can() {
+async fn windows_programs_rename_files() {
     let server = MockServer::start().await;
     server.put_file("/alice/old.txt", "content");
+    server.put_file("/alice/other.txt", "other");
+    server.put_file("/alice/d/sub/x.txt", "x");
     let mounted = Mounted::new(&server.root(), &[]);
-    let refused = std::fs::rename(mounted.path("old.txt"), mounted.path("new.txt"));
-    let message = refused.as_ref().unwrap_err().to_string();
-    assert_eq!(
-        refused.unwrap_err().kind(),
-        ErrorKind::CrossesDevices,
-        "{message}"
+    let shown = powershell(
+        &mounted,
+        "Rename-Item $at/old.txt new.txt; \
+         try { Rename-Item $at/new.txt other.txt } catch { 'refused' }; \
+         cmd /c \"ren $at\\d e\"; cmd /c \"move $at\\new.txt $at\\e\\\" | Out-Null; \
+         Move-Item $at/e $at/f; Move-Item -Force $at/other.txt $at/f/new.txt; \
+         Rename-Item $at/f/new.txt NEW.TXT; \
+         (Get-ChildItem -Recurse -Name $at | Sort-Object) -join ' '",
     );
+    let (refused, names) = shown.split_once("\r\n").unwrap();
+    assert_eq!(refused, "refused");
+    assert_eq!(names, r"f f\NEW.TXT f\sub f\sub\x.txt");
+    assert_eq!(server.text("/alice/f/NEW.TXT").as_deref(), Some("other"));
+}
+
+/// Office and .NET save a file in this way, which also keeps what it was before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_replaced_as_a_whole() {
+    let server = MockServer::start().await;
+    server.add_file("/alice/doc", "/alice/", "v1", "text/turtle");
+    let mounted = Mounted::new(&server.root(), &[]);
     powershell(
         &mounted,
-        "[IO.File]::Move(\"$at\\old.txt\", \"$at\\new.txt\")",
+        "[IO.File]::WriteAllText(\"$at\\doc.tmp\", 'v2'); \
+         [IO.File]::Replace(\"$at\\doc.tmp\", \"$at\\doc\", \"$at\\doc.bak\")",
     );
-    assert_eq!(server.text("/alice/new.txt").as_deref(), Some("content"));
-    assert!(!server.exists("/alice/old.txt"));
+    assert_eq!(server.text("/alice/doc").as_deref(), Some("v2"));
+    assert_eq!(server.text("/alice/doc.bak").as_deref(), Some("v1"));
+    assert!(!server.exists("/alice/doc.tmp"));
+}
+
+/// Explorer, for one, has the directories open that it shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_can_be_renamed_while_it_is_open() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/d/sub/x.txt", "x");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let open = |p: &str| {
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        options.open(mounted.path(p)).unwrap()
+    };
+    let directory = open("d");
+    std::fs::rename(mounted.path("d"), mounted.path("e")).unwrap();
+    assert!(
+        directory.metadata().unwrap().is_dir(),
+        "found by its new path"
+    );
+    let others = open("e/sub");
+    drop(directory);
+    // Not while something in it is open: so it is on any drive.
+    let refused = std::fs::rename(mounted.path("e"), mounted.path("f"));
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert!(others.metadata().unwrap().is_dir());
+    drop(others);
+    std::fs::rename(mounted.path("e"), mounted.path("f")).unwrap();
+    assert_eq!(server.text("/alice/f/sub/x.txt").as_deref(), Some("x"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

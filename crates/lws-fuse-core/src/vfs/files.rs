@@ -111,7 +111,15 @@ impl Vfs {
         if let Some(info) = self.local_info(&file.open) {
             return Ok(info);
         }
-        self.stat(&on_server(&file.open)?).await
+        let mut path = on_server(&file.open)?;
+        loop {
+            match self.stat(&path).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    path = self.renamed_since(&file.open, &path).await.ok_or(e)?;
+                }
+                info => return info,
+            }
+        }
     }
 
     /// What is known about a file from its local copy, if there is one.
@@ -134,12 +142,30 @@ impl Vfs {
         if let Some(read) = copied {
             return read.map_err(|e| local(&file.path(), &e));
         }
-        let path = on_server(&file.open)?;
+        let mut path = on_server(&file.open)?;
+        loop {
+            match self.read_at(file, &path, offset, length).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    path = self.renamed_since(&file.open, &path).await.ok_or(e)?;
+                }
+                read => return read,
+            }
+        }
+    }
+
+    /// Reads from the server, where the file is at `path`.
+    async fn read_at(
+        &self,
+        file: &File,
+        path: &StoragePath,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>> {
         let mut ahead = file.ahead.lock().await;
         let changes = {
             let recent = self.recent();
             if ahead.is_new() {
-                if let Some(block) = recent.beginning(&path) {
+                if let Some(block) = recent.beginning(path) {
                     ahead.begin_with(block);
                 }
             }
@@ -148,14 +174,14 @@ impl Vfs {
         let mut fetched = false;
         let fetch = |from, length| {
             fetched = true;
-            self.storage.read_range(&path, from, length)
+            self.storage.read_range(path, from, length)
         };
         let read = ahead.read(offset, length, fetch).await?;
         if read.range_ignored {
             debug!("The server ignores ranges; {path} is read whole");
             file.open.state().whole = true;
         } else if let Some(block) = ahead.beginning().filter(|_| fetched) {
-            self.recent().put_beginning(changes, &path, block);
+            self.recent().put_beginning(changes, path, block);
         }
         Ok(read.data)
     }
@@ -205,13 +231,24 @@ impl Vfs {
         if open.state().length().is_some() {
             return Ok(());
         }
-        let path = on_server(open)?;
-        let file = local_file(self.spool.path()).map_err(|e| local(&path, &e))?;
-        let found = self.storage.download(&path, file.path()).await?;
-        // To go on with an empty file instead would lose what was in it.
-        let found = found.ok_or_else(|| not_found(&path))?;
-        open.state().load(file, found);
-        Ok(())
+        let mut path = on_server(open)?;
+        loop {
+            let file = local_file(self.spool.path()).map_err(|e| local(&path, &e))?;
+            let found = self.storage.download(&path, file.path()).await?;
+            let Some(found) = found else {
+                // To go on with an empty file instead would lose what was in it.
+                let renamed = self.renamed_since(open, &path).await;
+                path = renamed.ok_or_else(|| not_found(&path))?;
+                continue;
+            };
+            let mut state = open.state();
+            if state.path == path {
+                state.load(file, found);
+                return Ok(());
+            }
+            // Renamed meanwhile, and this is a version of what was there before.
+            path = state.path.clone();
+        }
     }
 
     /// Uploads what was changed through this handle, as far as it has not been.
@@ -244,6 +281,7 @@ impl Vfs {
         let mut result = Ok(());
         for open in self.open_files() {
             result = result.and(self.upload(&open).await);
+            self.drop_unused(&open);
         }
         result
     }
@@ -288,11 +326,16 @@ impl Vfs {
             Err(e) if is_conflict(e) => self.give_way(open, e).await,
             Err(e) => self.keep(open, e).await,
         }
+        self.drop_unused(open);
+        result
+    }
+
+    /// Forgets a file, and with it the local copy, if nobody has it open and all of it is uploaded.
+    pub(super) fn drop_unused(&self, open: &Arc<OpenFile>) {
         let mut files = self.files();
         if open.handles.load(Ordering::Relaxed) == 0 && !open.state().is_changed() {
             remove(&mut files, open);
         }
-        result
     }
 
     /// Uploads the changes made to a file until now, if there are any.
@@ -313,6 +356,21 @@ impl Vfs {
 
     async fn store(&self, open: &Arc<OpenFile>, pending: Pending) -> Result<()> {
         let _uploading = open.uploading.lock().await;
+        self.store_now(open, pending).await
+    }
+
+    /// Uploads the changes made to a file until now, if there are any. For those who have locked
+    /// [`OpenFile::uploading`] already.
+    pub(super) async fn store_changes(&self, open: &Arc<OpenFile>) -> Result<()> {
+        let pending = open.state().pending();
+        if let Some(pending) = pending {
+            self.store_now(open, pending).await?;
+        }
+        self.discard_saved(open);
+        Ok(())
+    }
+
+    async fn store_now(&self, open: &Arc<OpenFile>, pending: Pending) -> Result<()> {
         let pending = open.state().still_pending(pending);
         let Some(pending) = pending else {
             return Ok(());
@@ -476,7 +534,7 @@ impl Vfs {
 
     /// Uploads a file after `delay`, unless somebody is writing to it then, who will close it. This
     /// replaces an earlier call for the same file.
-    fn upload_later(&self, open: &Arc<OpenFile>, delay: Duration) {
+    pub(super) fn upload_later(&self, open: &Arc<OpenFile>, delay: Duration) {
         let put_off = {
             let mut state = open.state();
             state.put_off += 1;
@@ -603,10 +661,10 @@ fn on_server(open: &OpenFile) -> Result<StoragePath> {
     Ok(state.path.clone())
 }
 
-fn not_found(path: &StoragePath) -> Error {
+pub(super) fn not_found(path: &StoragePath) -> Error {
     Error::new(ErrorKind::NotFound, format!("no such file: {path}"))
 }
 
-fn local(path: &StoragePath, error: &std::io::Error) -> Error {
+pub(super) fn local(path: &StoragePath, error: &std::io::Error) -> Error {
     Error::local(format!("the local copy of {path} cannot be used"), error)
 }

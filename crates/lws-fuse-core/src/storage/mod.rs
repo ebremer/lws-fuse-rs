@@ -6,6 +6,7 @@
 
 mod discovery;
 mod listing;
+mod moving;
 mod navigation;
 mod read;
 mod request;
@@ -16,12 +17,14 @@ use std::time::{Duration, SystemTime};
 
 use lws_client::auth::{Authenticator, same_origin};
 use lws_client::{Client, Url};
+use tokio::sync::OnceCell;
 
 use crate::{Error, ErrorKind, Result};
 
 pub use listing::Member;
 pub use navigation::Listing;
 pub use read::{Download, RangeRead};
+pub(crate) use write::New;
 pub use write::{Expected, Stored};
 
 /// `lws-client` always limits the time of a whole request, body included, which would cut off large
@@ -90,6 +93,8 @@ pub struct Storage {
     root: Url,
     options: Options,
     tree: navigation::Tree,
+    /// What can be moved, once that was needed and the server has said.
+    movable: OnceCell<discovery::Movable>,
 }
 
 impl Storage {
@@ -146,6 +151,7 @@ impl Storage {
             root,
             options,
             tree: navigation::Tree::default(),
+            movable: OnceCell::new(),
         })
     }
 

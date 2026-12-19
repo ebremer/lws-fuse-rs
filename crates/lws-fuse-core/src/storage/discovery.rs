@@ -1,11 +1,11 @@
-//! Finding the storage's root container from the URL the user gave.
+//! What a storage says about itself: where its root container is, and what it lets clients do.
 
 use lws_client::Url;
 use lws_client::constants::{service, spec, types};
 use lws_client::model::StorageDescription;
 use lws_client::types::has_type;
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::Storage;
 use super::listing::{is_json, strings};
@@ -27,8 +27,15 @@ struct Root {
 impl Root {
     /// Whether the storage implements LWS 1.0, which this client does, as far as it says.
     fn is_known(&self) -> bool {
-        self.versions.is_empty() || self.versions.iter().any(|v| v == spec::CORE)
+        is_known(&self.versions)
     }
+}
+
+/// What clients can move to another container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Movable {
+    pub files: bool,
+    pub directories: bool,
 }
 
 impl Storage {
@@ -67,9 +74,10 @@ impl Storage {
             Ok((response.metadata.url, body))
         });
         let (here, body) = document.await?;
-        let Some(root) = parse(&here, &body)? else {
+        let Some(description) = parse(&here, &body)? else {
             return Ok(here);
         };
+        let root = root_of(&here, &description)?;
         info!("{url} describes a storage; its root is {}", root.url);
         if !root.is_known() {
             warn!(
@@ -81,6 +89,50 @@ impl Storage {
         }
         Ok(root.url)
     }
+
+    /// What the storage that the root is in lets clients move. An error is one that may pass.
+    pub(super) async fn find_movable(&self) -> Result<Movable> {
+        let found = match self.read_description().await {
+            Ok(Some((url, body))) => parse(&url, &body),
+            Ok(None) => Ok(None),
+            Err(e) if matches!(e.kind(), ErrorKind::Io | ErrorKind::Busy) => return Err(e),
+            Err(e) => Err(e),
+        };
+        let description = found.unwrap_or_else(|e| {
+            debug!("No usable storage description: {e}");
+            None
+        });
+        Ok(description.as_ref().map(movable).unwrap_or_default())
+    }
+
+    /// Reads the storage description that the root leads to, if it does.
+    async fn read_description(&self) -> Result<Option<(Url, Vec<u8>)>> {
+        let root = self.head(&self.root).await?;
+        let Some(url) = root.storage() else {
+            return Ok(None);
+        };
+        let elsewhere;
+        let reader = if self.is_ours(url) {
+            self
+        } else {
+            // Without this storage's credentials.
+            elsewhere = Self::at(url.clone(), None, self.options.clone())?;
+            &elsewhere
+        };
+        let (found, body) = reader.document(url, ACCEPT).await?;
+        Ok(Some((found.url, body)))
+    }
+}
+
+/// Whether LWS 1.0 is among these versions, or there are none, as in the earlier drafts.
+fn is_known(versions: &[String]) -> bool {
+    versions.is_empty() || versions.iter().any(|v| v == spec::CORE)
+}
+
+/// What a `conformsTo` can name, without what is no URI.
+fn versions(named: Vec<String>) -> Vec<String> {
+    let versions = named.into_iter().filter(|v| Url::parse(v).is_ok());
+    versions.collect()
 }
 
 fn can_take_slash(url: &Url) -> bool {
@@ -88,7 +140,7 @@ fn can_take_slash(url: &Url) -> bool {
 }
 
 /// Reads the storage description at `url`; `None` if the document is not one.
-fn parse(url: &Url, body: &[u8]) -> Result<Option<Root>> {
+fn parse(url: &Url, body: &[u8]) -> Result<Option<StorageDescription>> {
     let Ok(Value::Object(mut document)) = serde_json::from_slice(body) else {
         return Ok(None);
     };
@@ -96,20 +148,45 @@ fn parse(url: &Url, body: &[u8]) -> Result<Option<Root>> {
         return Ok(None);
     }
     document.entry("id").or_insert_with(|| url.as_str().into());
-    let invalid = |why: &str| {
-        let message = format!("the storage description {url} cannot be used: {why}");
-        Error::new(ErrorKind::Invalid, message)
-    };
     let description = StorageDescription::from_json(url, document.into());
-    let description = description.map_err(|e| invalid(&e.to_string()))?;
-    let root = description
-        .service(service::STORAGE_ROOT)
-        .ok_or_else(|| invalid("it names no valid storage root"))?;
-    let versions = root.conforms_to().into_iter();
-    Ok(Some(Root {
+    description
+        .map(Some)
+        .map_err(|e| unusable(url, &e.to_string()))
+}
+
+fn unusable(url: &Url, why: &str) -> Error {
+    let message = format!("the storage description {url} cannot be used: {why}");
+    Error::new(ErrorKind::Invalid, message)
+}
+
+/// The root that the description at `url` names.
+fn root_of(url: &Url, description: &StorageDescription) -> Result<Root> {
+    let root = description.service(service::STORAGE_ROOT);
+    let root = root.ok_or_else(|| unusable(url, "it names no valid storage root"))?;
+    Ok(Root {
         url: root.service_endpoint.clone(),
-        versions: versions.filter(|v| Url::parse(v).is_ok()).collect(),
-    }))
+        versions: versions(root.conforms_to()),
+    })
+}
+
+/// What a storage with this description lets clients move: nothing unless it says so.
+fn movable(description: &StorageDescription) -> Movable {
+    let Some(capability) = description.move_capability() else {
+        return Movable::default();
+    };
+    let versions = versions(capability.conforms_to.clone());
+    if !is_known(&versions) {
+        warn!(
+            "The storage lets clients move resources as {} defines it, which this client does not \
+             know; it copies them instead",
+            versions.join(", ")
+        );
+        return Movable::default();
+    }
+    Movable {
+        files: capability.moves_data_resources(),
+        directories: capability.moves_containers(),
+    }
 }
 
 #[cfg(test)]
@@ -121,7 +198,18 @@ mod tests {
 
     fn parse_json(document: Value) -> Result<Option<Root>> {
         let url = Url::parse("https://s.example/").unwrap();
-        parse(&url, document.to_string().as_bytes())
+        let description = parse(&url, document.to_string().as_bytes())?;
+        description.map(|d| root_of(&url, &d)).transpose()
+    }
+
+    /// What can be moved in a storage with this capability, whose root has this `conformsTo`.
+    fn movable_with(capability: Value, root: Value) -> (bool, bool) {
+        let url = Url::parse("https://s.example/").unwrap();
+        let root = json!({"type": "StorageRoot", "serviceEndpoint": "/", "conformsTo": root});
+        let document = json!({"type": "Storage", "service": [root], "capability": [capability]});
+        let description = parse(&url, document.to_string().as_bytes()).unwrap();
+        let movable = movable(&description.unwrap());
+        (movable.files, movable.directories)
     }
 
     /// The root of a storage whose `StorageRoot` has this `conformsTo`.
@@ -193,11 +281,49 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_capability_names_can_be_moved() {
+        let core = json!([spec::CORE]);
+        for (applies_to, expected) in [
+            (json!(["DataResource", "Container"]), (true, true)),
+            (json!("Container"), (false, true)),
+            (
+                json!(["https://www.w3.org/ns/lws#DataResource"]),
+                (true, false),
+            ),
+            (json!([]), (false, false)),
+            (Value::Null, (true, false)), // as the specification has it
+        ] {
+            let capability = json!({"type": "MoveResource", "appliesTo": applies_to});
+            let found = movable_with(capability, core.clone());
+            assert_eq!(found, expected, "{applies_to}");
+        }
+        let other = json!({"type": "ExposedMetadata", "appliesTo": ["DataResource"]});
+        assert_eq!(movable_with(other, core), (false, false));
+    }
+
+    #[test]
+    fn a_capability_is_only_used_in_a_version_that_is_known() {
+        let moving = |versions| json!({"type": "lws:MoveResource", "conformsTo": versions});
+        let (core, next) = (json!([spec::CORE]), json!([NEXT]));
+        let both = json!([NEXT, spec::CORE]);
+        for (own, root, expected) in [
+            (next.clone(), core.clone(), false),
+            (both, next.clone(), true),
+            (Value::Null, next, false), // then it is that of the root
+            (Value::Null, core, true),
+            (Value::Null, Value::Null, true), // an earlier draft
+        ] {
+            let found = movable_with(moving(own.clone()), root.clone());
+            assert_eq!(found, (expected, false), "{own} in {root}");
+        }
+    }
+
+    #[test]
     fn other_documents_are_not_descriptions() {
         for document in [json!({"type": "Container"}), json!([]), json!({})] {
             assert_eq!(parse_json(document.clone()).unwrap(), None, "{document}");
         }
         let url = Url::parse("https://s.example/").unwrap();
-        assert_eq!(parse(&url, b"<html>").unwrap(), None);
+        assert!(parse(&url, b"<html>").unwrap().is_none());
     }
 }

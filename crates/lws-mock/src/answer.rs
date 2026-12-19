@@ -20,9 +20,10 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
+use crate::moving::linkset_of;
 use crate::{Failure, Resource, Settings, State, lock};
 
-const LWS: &str = "https://www.w3.org/ns/lws#";
+pub const LWS: &str = "https://www.w3.org/ns/lws#";
 const DCTERMS: &str = "http://purl.org/dc/terms/";
 const PROFILE: &str = r#"application/ld+json; profile="https://www.w3.org/ns/lws/v1""#;
 /// What stays as it is in a path (RFC 3986 `pchar`, but for `%`).
@@ -48,14 +49,14 @@ const ENCODED: &AsciiSet = &NON_ALPHANUMERIC
 type Body = BoxBody<Bytes, io::Error>;
 
 /// An answer before it is turned into HTTP.
-struct Answer {
+pub struct Answer {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
 }
 
 impl Answer {
-    fn status(status: u16) -> Self {
+    pub fn status(status: u16) -> Self {
         Self {
             status: StatusCode::from_u16(status).expect("a valid status"),
             headers: HeaderMap::new(),
@@ -63,15 +64,33 @@ impl Answer {
         }
     }
 
-    fn header(mut self, name: HeaderName, value: impl AsRef<str>) -> Self {
+    pub fn header(mut self, name: HeaderName, value: impl AsRef<str>) -> Self {
         let value = value.as_ref().parse().expect("a valid header value");
         self.headers.append(name, value);
         self
     }
 
-    fn body(mut self, body: impl Into<Bytes>) -> Self {
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = body.into();
         self
+    }
+}
+
+/// Counts a request as being answered, as long as it lasts.
+struct Answering<'a>(&'a Mutex<State>);
+
+impl<'a> Answering<'a> {
+    fn one_more(state: &'a Mutex<State>) -> Self {
+        let mut counts = lock(state);
+        counts.answering += 1;
+        counts.most_at_once = counts.most_at_once.max(counts.answering);
+        Self(state)
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        lock(self.0).answering -= 1;
     }
 }
 
@@ -81,6 +100,7 @@ pub async fn answer(
     address: SocketAddr,
     state: &Mutex<State>,
 ) -> io::Result<Response<Body>> {
+    let _answering = Answering::one_more(state);
     let (request, body) = request.into_parts();
     let head = request.method == Method::HEAD;
     let (failure, settings) = {
@@ -170,7 +190,7 @@ fn trickled(body: Bytes, pause: Duration) -> Body {
     channel.boxed()
 }
 
-fn text(request: &Parts, header: impl AsHeaderName) -> Option<&str> {
+pub fn text(request: &Parts, header: impl AsHeaderName) -> Option<&str> {
     request.headers.get(header)?.to_str().ok()
 }
 
@@ -184,17 +204,24 @@ fn wants_container(request: &Parts) -> bool {
 }
 
 /// The name in a path: its last segment, decoded.
-fn name(path: &str) -> String {
+pub fn name(path: &str) -> String {
     let name = path.trim_end_matches('/').rsplit('/').next();
     let name = percent_decode_str(name.unwrap_or_default());
     name.decode_utf8_lossy().into_owned()
+}
+
+/// The path of `name` in the container at `parent`, where URIs mirror the hierarchy.
+pub fn child(parent: &str, name: &str, container: bool) -> String {
+    let encoded = utf8_percent_encode(name, ENCODED);
+    format!("{parent}{encoded}{}", if container { "/" } else { "" })
 }
 
 impl State {
     fn serve(&mut self, request: &Parts, body: Bytes, address: SocketAddr) -> Answer {
         let path = request.uri.path();
         let origin = format!("http://{address}");
-        if path == "/storage" {
+        let described = self.settings.storage_link.as_deref();
+        if path == "/storage" || described.is_some_and(|url| url.ends_with(path)) {
             return self.description(&origin);
         }
         if let Some(token) = &self.settings.required_token {
@@ -205,6 +232,14 @@ impl State {
         let chunked = request.headers.contains_key(TRANSFER_ENCODING);
         if chunked && self.settings.length_required {
             return Answer::status(411);
+        }
+        if let Some(resource) = linkset_of(path).filter(|p| self.resources.contains_key(*p)) {
+            return self.linkset(request, resource, &body, &origin);
+        }
+        if !self.resources.contains_key(path) {
+            if let Some(present) = self.renamed.get(path) {
+                return Answer::status(301).header(LOCATION, present);
+            }
         }
         match request.method {
             Method::POST => return self.create(request, path, body, &origin),
@@ -242,23 +277,23 @@ impl State {
         if self.settings.rename_on_create {
             wanted += "-srv";
         }
-        let mut members = self.resources.iter();
-        if members.any(|(p, r)| r.parent.as_deref() == Some(path) && name(p) == wanted) {
-            wanted += &format!("-{number}");
-        }
         let directory = if self.settings.flat_ids {
             format!("/id/{number}/")
         } else {
             path.to_owned()
         };
-        let encoded = utf8_percent_encode(&wanted, ENCODED);
-        let id = format!("{directory}{encoded}{}", if container { "/" } else { "" });
+        let mut id = child(&directory, &wanted, container);
+        // Taken by a member, or by one that has been moved to another container since.
+        if self.member(path, &wanted).is_some() || self.resources.contains_key(&id) {
+            id = child(&directory, &format!("{wanted}-{number}"), container);
+        }
         let resource = Resource {
             container,
             parent: Some(path.to_owned()),
             data: if container { Bytes::new() } else { body },
             media_type: text(request, CONTENT_TYPE).unwrap_or_default().to_owned(),
             version: number,
+            links_version: number,
             modified: SystemTime::now(),
         };
         let mut answer = resource.describe(Answer::status(201), &id, &self.settings, origin);
@@ -305,6 +340,14 @@ impl State {
         }
     }
 
+    /// The path of the member of the container at `container` that is called `wanted`.
+    pub fn member(&self, container: &str, wanted: &str) -> Option<String> {
+        let mut members = self.resources.iter();
+        let member =
+            members.find(|(p, r)| r.parent.as_deref() == Some(container) && name(p) == wanted)?;
+        Some(member.0.clone())
+    }
+
     fn delete(&mut self, request: &Parts, path: &str) -> Answer {
         if let Some(status) = self.settings.delete_status {
             return Answer::status(status);
@@ -312,7 +355,19 @@ impl State {
         if path == crate::ROOT {
             return Answer::status(405);
         }
-        if !self.resources.contains_key(path) {
+        if self
+            .undeletable
+            .iter()
+            .any(|kept| self.is_within(path, kept))
+        {
+            return Answer::status(403);
+        }
+        let etag = self.resources.get(path).map(Resource::etag);
+        let if_match = text(request, IF_MATCH);
+        if if_match.is_some_and(|wanted| etag.as_deref() != Some(wanted)) {
+            return Answer::status(412);
+        }
+        if etag.is_none() {
             return Answer::status(404);
         }
         let whole = self.settings.delete_members_too || text(request, "depth") == Some("infinity");
@@ -343,12 +398,23 @@ impl State {
         if !earlier {
             service["conformsTo"] = self.settings.root_conforms_to.clone();
         }
-        let document = json!({
+        let mut document = json!({
             "@context": ["https://www.w3.org/ns/cid/v1", "https://www.w3.org/ns/lws/v1"],
             "id": format!("{origin}/storage"),
             "type": "Storage",
             "service": [service],
         });
+        if !self.settings.movable.is_empty() {
+            let mut capability = json!({
+                "type": "MoveResource",
+                "appliesTo": self.settings.movable,
+                "preservesIdentifier": !self.settings.new_ids_on_move,
+            });
+            if !self.settings.move_conforms_to.is_null() {
+                capability["conformsTo"] = self.settings.move_conforms_to.clone();
+            }
+            document["capability"] = json!([capability]);
+        }
         let media_type = if earlier {
             "application/lws+cid"
         } else {
@@ -410,7 +476,7 @@ impl State {
 }
 
 impl Resource {
-    fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         if self.container {
             "Container"
         } else {
@@ -443,15 +509,18 @@ impl Resource {
             own_type = format!(r#"; anchor="{path}""#);
             own_linkset = format!(r#"; anchor="{origin}{path}""#);
         }
+        let linkset = settings.linkset_origin.as_deref().unwrap_or_default();
+        let linkset = format!("<{linkset}{path}.meta>");
+        let json = r#"type="application/linkset+json""#;
+        let storage = settings.storage_link.clone();
+        let storage = storage.unwrap_or_else(|| format!("{origin}/storage"));
         answer = answer
             .header(LINK, format!(r#"<{LWS}{kind}>; rel="type"{own_type}"#))
             .header(
                 LINK,
-                format!(
-                    r#"<{path}.meta>; rel="linkset"; type="application/linkset+json"{own_linkset}"#
-                ),
+                format!(r#"{linkset}; rel="linkset"; {json}{own_linkset}"#),
             )
-            .header(LINK, format!(r#"<{origin}/storage>; rel="{LWS}storage""#));
+            .header(LINK, format!(r#"<{storage}>; rel="{LWS}storage""#));
         match &self.parent {
             Some(parent) => answer.header(LINK, format!(r#"<{parent}>; rel="up""#)),
             None => answer,

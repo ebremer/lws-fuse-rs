@@ -147,6 +147,26 @@ impl Inodes {
         }
     }
 
+    /// Notes that what was at `from`, with everything below it, has taken the place of what was at `to`.
+    pub fn renamed(&mut self, from: &StoragePath, to: &StoragePath) {
+        if from == to {
+            return;
+        }
+        self.deleted(to);
+        let moved = self.by_path.iter();
+        let moved = moved.filter_map(|(path, n)| Some((path.clone(), path.moved(from, to)?, *n)));
+        let moved: Vec<_> = moved.collect();
+        for (path, _, _) in &moved {
+            self.by_path.remove(path);
+        }
+        for (_, path, number) in moved {
+            if let Some(inode) = self.by_number.get_mut(&number) {
+                inode.path = path.clone();
+            }
+            self.by_path.insert(path, number);
+        }
+    }
+
     /// Notes that `number` is at `path` now: the server has given a new file another name.
     pub fn moved(&mut self, number: u64, path: &StoragePath) {
         let Some(inode) = self.by_number.get_mut(&number) else {
@@ -228,6 +248,35 @@ mod tests {
         assert!(inodes.child(file, "x").is_none());
         let child = inodes.child(directory, "x").unwrap();
         assert_eq!(child.unwrap(), path("/a/x"));
+    }
+
+    #[test]
+    fn a_renamed_directory_keeps_its_number_and_so_does_what_is_in_it() {
+        let mut inodes = Inodes::new();
+        let a = inodes.look_up(&path("/a"), true);
+        let x = inodes.look_up(&path("/a/x"), false);
+        let other = inodes.look_up(&path("/ab"), false);
+        inodes.renamed(&path("/a"), &path("/d/b"));
+        assert_eq!(at(&inodes, a).as_deref(), Some("/d/b"));
+        assert_eq!(at(&inodes, x).as_deref(), Some("/d/b/x"));
+        assert_eq!(at(&inodes, other).as_deref(), Some("/ab"));
+        assert_eq!(inodes.look_up(&path("/d/b/x"), false), x);
+        assert_ne!(inodes.look_up(&path("/a/x"), false), x, "a new file");
+        inodes.renamed(&path("/d/b"), &path("/d/b/c"));
+        assert_eq!(at(&inodes, x).as_deref(), Some("/d/b/c/x"), "all at once");
+    }
+
+    #[test]
+    fn a_file_that_replaces_another_keeps_its_own_number() {
+        let mut inodes = Inodes::new();
+        let a = inodes.look_up(&path("/a"), false);
+        let b = inodes.look_up(&path("/b"), false);
+        inodes.renamed(&path("/a"), &path("/b"));
+        assert_eq!(at(&inodes, a).as_deref(), Some("/b"));
+        assert_eq!(at(&inodes, b), None, "deleted");
+        inodes.forget(b, 1);
+        inodes.renamed(&path("/b"), &path("/b"));
+        assert_eq!(at(&inodes, a).as_deref(), Some("/b"));
     }
 
     #[test]

@@ -241,6 +241,117 @@ async fn files_and_directories_are_created_and_deleted() {
 /// Few programs look whether closing a file failed, and Windows does not even tell them. So the changes
 /// are kept and saved.
 #[tokio::test(flavor = "multi_thread")]
+async fn files_and_directories_are_renamed() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "a");
+    server.put_file("/alice/d/sub/x.txt", "x");
+    server.mkdir("/alice/empty/");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let rename = |from: &str, to: &str| std::fs::rename(mounted.path(from), mounted.path(to));
+    let names = |directory: &str| {
+        let entries = std::fs::read_dir(mounted.path(directory)).unwrap();
+        let name = |e: std::io::Result<std::fs::DirEntry>| e.unwrap().file_name();
+        let names = entries.map(|e| name(e).into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    let read = |p: &str| std::fs::read_to_string(mounted.path(p)).unwrap();
+
+    rename("a.txt", "b.txt").unwrap();
+    assert_eq!(names(""), ["b.txt", "d", "empty"]);
+    assert_eq!(read("b.txt"), "a");
+    assert!(!mounted.path("a.txt").exists());
+    rename("d", "e").unwrap();
+    assert_eq!(names(""), ["b.txt", "e", "empty"]);
+    assert_eq!(read("e/sub/x.txt"), "x");
+    rename("e/sub", "empty/sub").unwrap();
+    assert_eq!(read("empty/sub/x.txt"), "x");
+
+    // As many programs save a file.
+    for content in ["first", "second"] {
+        std::fs::write(mounted.path("b.txt.tmp"), content).unwrap();
+        rename("b.txt.tmp", "b.txt").unwrap();
+        assert_eq!(read("b.txt"), content);
+        assert_eq!(server.text("/alice/b.txt").as_deref(), Some(content));
+    }
+    assert_eq!(names(""), ["b.txt", "e", "empty"]);
+
+    let refused = |from, to| rename(from, to).unwrap_err().kind();
+    assert_eq!(refused("missing", "new"), ErrorKind::NotFound);
+    assert!(rename("b.txt", "e").is_err());
+    assert!(rename("e", "b.txt").is_err());
+    assert!(rename("e", "empty").is_err());
+    assert!(rename("empty", "empty/sub/inner").is_err());
+    server.refuse_delete("/alice/b.txt");
+    assert_eq!(refused("b.txt", "c.txt"), ErrorKind::PermissionDenied);
+    assert_eq!(names(""), ["b.txt", "e", "empty"]);
+    assert_eq!(read("b.txt"), "second");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_can_be_renamed_while_it_is_open() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "old");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .read(true)
+        .append(true)
+        .open(mounted.path("a.txt"))
+        .unwrap();
+    let mut new = options
+        .create_new(true)
+        .open(mounted.path("new.tmp"))
+        .unwrap();
+    file.write_all(b", and").unwrap();
+    new.write_all(b"new").unwrap();
+    for (from, to) in [("a.txt", "b.txt"), ("new.tmp", "new.txt")] {
+        std::fs::rename(mounted.path(from), mounted.path(to)).unwrap();
+    }
+    file.write_all(b" more").unwrap();
+    new.write_all(b"er").unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 13);
+    let mut content = String::new();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.read_to_string(&mut content).unwrap();
+    assert_eq!(content, "old, and more");
+    drop((file, new));
+    for (name, content) in [("b.txt", "old, and more"), ("new.txt", "newer")] {
+        let shown = std::fs::read_to_string(mounted.path(name)).unwrap();
+        assert_eq!(shown, content);
+        let text = server.text(&format!("/alice/{name}"));
+        assert_eq!(text.as_deref(), Some(content));
+    }
+    assert_eq!(std::fs::read_dir(&mounted.at).unwrap().count(), 2);
+    assert!(!server.created().contains(&"/alice/new.tmp".to_owned()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_moves_what_only_gets_another_directory() {
+    let server = MockServer::start().await;
+    server.set(|s| s.movable = vec!["DataResource", "Container"]);
+    server.put_file("/alice/a/x.txt", "x");
+    server.put_file("/alice/a/sub/y.txt", "y");
+    server.mkdir("/alice/b/");
+    let mounted = Mounted::new(&server.root(), &[]);
+    for moved in ["x.txt", "sub"] {
+        let (from, to) = (format!("a/{moved}"), format!("b/{moved}"));
+        std::fs::rename(mounted.path(&from), mounted.path(&to)).unwrap();
+    }
+    assert_eq!(server.count_method("PATCH"), 2);
+    assert_eq!(
+        server.count_method("POST") + server.count_method("DELETE"),
+        0
+    );
+    for (name, content) in [("b/x.txt", "x"), ("b/sub/y.txt", "y")] {
+        let shown = std::fs::read_to_string(mounted.path(name)).unwrap();
+        assert_eq!(shown, content);
+    }
+    assert_eq!(std::fs::read_dir(mounted.path("a")).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_the_server_refuses_is_not_lost() {
     let server = MockServer::start().await;
     server.put_file("/alice/doc.txt", "old");
@@ -336,6 +447,8 @@ async fn nothing_is_lost_if_the_last_uploads_are_cut_short() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_mounted_is_explained() {
+    #[cfg(unix)]
+    let _turn = common::turn::Turn::wait();
     let server = MockServer::start().await;
     let directory = tempfile::tempdir().unwrap();
     let run = |url: &str, at: &std::path::Path| {

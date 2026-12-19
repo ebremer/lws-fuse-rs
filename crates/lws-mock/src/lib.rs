@@ -6,17 +6,20 @@
 //!   storage;
 //! - a data resource is served whole or by `Range`;
 //! - `POST` to a container creates a resource in it, named after the `Slug`; `PUT` only replaces the
-//!   content of an existing one, and honors `If-Match`; `DELETE` refuses a container with members;
+//!   content of an existing one; `DELETE` refuses a container with members; both honor `If-Match`;
+//! - `<resource>.meta` is the linkset of a resource. Where the server lets clients move resources, a
+//!   JSON Patch of its `up` link does that;
 //! - `/storage` is the storage description, whose `StorageRoot` is `/alice/`.
 //!
-//! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. Moving comes with
-//! `P6` and authorization with `P7` of `TODO.md`.
+//! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. Authorization comes
+//! with `P7` of `TODO.md`.
 //!
 //! Containment is kept apart from the URIs, as in LWS: see [`MockServer::add`].
 
 #![forbid(unsafe_code)]
 
 mod answer;
+mod moving;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -77,6 +80,23 @@ pub struct Settings {
     pub description_root: Option<String>,
     /// The `conformsTo` of the description's `StorageRoot`.
     pub root_conforms_to: Value,
+    /// What clients can move to another container, such as `["DataResource", "Container"]`: the
+    /// `appliesTo` of the description's `MoveResource` capability, which is left out when empty.
+    pub movable: Vec<&'static str>,
+    /// The `conformsTo` of that capability; none when null.
+    pub move_conforms_to: Value,
+    /// Give what is moved a new URI below that of its container, and a new `ETag`, and answer requests for
+    /// the old one with `301`. Otherwise it keeps them.
+    pub new_ids_on_move: bool,
+    /// Answer every `PATCH` with this status, and move nothing.
+    pub move_status: Option<u16>,
+    /// Make the `ETag`s of linksets weak, which no `If-Match` matches.
+    pub weak_linkset_etags: bool,
+    /// The origin in the links to linksets.
+    pub linkset_origin: Option<String>,
+    /// Where the links to the storage description lead, which is served there too; to `/storage` when
+    /// `None`.
+    pub storage_link: Option<String>,
     /// Give created resources URIs that do not mirror the hierarchy: `/id/<number>/<name>`.
     pub flat_ids: bool,
     /// Choose another name than the `Slug` for a created resource: `<slug>-srv`.
@@ -125,6 +145,13 @@ impl Default for Settings {
             trickle: None,
             description_root: None,
             root_conforms_to: json!(["https://www.w3.org/TR/lws10-core/"]),
+            movable: Vec::new(),
+            move_conforms_to: Value::Null,
+            new_ids_on_move: false,
+            move_status: None,
+            weak_linkset_etags: false,
+            linkset_origin: None,
+            storage_link: None,
             flat_ids: false,
             rename_on_create: false,
             omit_location: false,
@@ -168,6 +195,8 @@ struct Resource {
     data: Bytes,
     media_type: String,
     version: u64,
+    /// The version of its linkset.
+    links_version: u64,
     modified: SystemTime,
 }
 
@@ -183,6 +212,14 @@ struct State {
     versions: u64,
     /// The paths of the resources created over HTTP.
     created: Vec<String>,
+    /// The present paths of the resources that a move has given another.
+    renamed: BTreeMap<String, String>,
+    last_patch: Option<Value>,
+    /// The paths of what may not be deleted, nor anything in it.
+    undeletable: Vec<String>,
+    /// How many requests are being answered, and the most that there were at a time.
+    answering: usize,
+    most_at_once: usize,
 }
 
 /// A running server. It stops when this is dropped.
@@ -279,6 +316,7 @@ impl MockServer {
             media_type: content.as_ref().map_or("", |(_, m)| m).to_owned(),
             data: content.map(|(data, _)| data).unwrap_or_default(),
             version: state.versions,
+            links_version: state.versions,
             modified: UNIX_EPOCH + NEW_YEAR,
         };
         state.resources.insert(path.to_owned(), resource);
@@ -305,6 +343,16 @@ impl MockServer {
     /// Removes the resource at `path`.
     pub fn remove(&self, path: &str) {
         self.state().resources.remove(path);
+    }
+
+    /// Refuses with `403` to delete the resource at `path`, which is a container's if there is one at
+    /// `path/`, and anything in it.
+    pub fn refuse_delete(&self, path: &str) {
+        let mut state = self.state();
+        let container = format!("{path}/");
+        let known = state.resources.contains_key(&container);
+        let kept = if known { container } else { path.to_owned() };
+        state.undeletable.push(kept);
     }
 
     /// Whether there is a resource at `path`.
@@ -344,6 +392,16 @@ impl MockServer {
         created + self.count(&format!("PUT {path}"))
     }
 
+    /// The path of the member of the container at `container` that is called `name`, if there is one.
+    pub fn member(&self, container: &str, name: &str) -> Option<String> {
+        self.state().member(container, name)
+    }
+
+    /// The body of the last `PATCH`, if it was JSON.
+    pub fn last_patch(&self) -> Option<Value> {
+        self.state().last_patch.clone()
+    }
+
     /// Serves `body` as the listing of the container at `path`.
     pub fn override_listing(&self, path: &str, body: impl Into<String>) {
         self.state().listings.insert(path.to_owned(), body.into());
@@ -364,6 +422,11 @@ impl MockServer {
     /// Every request so far, such as `GET /alice/?page=1`.
     pub fn requests(&self) -> Vec<String> {
         self.state().requests.clone()
+    }
+
+    /// The most requests that were answered at the same time.
+    pub fn most_at_once(&self) -> usize {
+        self.state().most_at_once
     }
 
     /// How many requests were exactly this, such as `GET /alice/`.

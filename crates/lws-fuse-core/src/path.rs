@@ -84,6 +84,13 @@ impl StoragePath {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 
+    /// This path, after what is at `from` was moved to `to`; `None` if it is neither `from` nor below it.
+    /// The root does not move.
+    pub fn moved(&self, from: &Self, to: &Self) -> Option<Self> {
+        let moves = from.contains(self) && !from.is_root() && !to.is_root();
+        moves.then(|| Self(format!("{to}{}", &self.0[from.0.len()..])))
+    }
+
     /// The path as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -151,6 +158,16 @@ mod tests {
     }
     fn container(p: &str) -> String {
         conventional_url(&url(ROOT), &path(p), true).into()
+    }
+
+    #[test]
+    fn what_is_in_a_directory_moves_with_it() {
+        let moved = |p: &str, from: &str, to: &str| path(p).moved(&path(from), &path(to));
+        assert_eq!(moved("/a", "/a", "/b/c"), Some(path("/b/c")));
+        assert_eq!(moved("/a/x/y", "/a", "/b/c"), Some(path("/b/c/x/y")));
+        assert_eq!(moved("/ab", "/a", "/b"), None);
+        assert_eq!(moved("/", "/a", "/b"), None);
+        assert_eq!(moved("/a", "/", "/b"), None);
     }
 
     #[test]

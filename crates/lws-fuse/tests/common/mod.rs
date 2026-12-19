@@ -24,9 +24,10 @@ const HOME_AND_TEMPORARY: [&str; 2] = if cfg!(windows) {
 };
 
 /// Lets one test at a time do something on Linux. A test that starts a program would otherwise, without
-/// meaning to, pass it the files that another has open, and close them once more.
+/// meaning to, pass it the files that another has open, and close them once more. [`Mounted`] sees to that,
+/// but a test that starts a program without one has to wait for its turn itself.
 #[cfg(unix)]
-mod turn {
+pub mod turn {
     use std::sync::{Condvar, Mutex};
     use std::thread::{ThreadId, current};
 
@@ -147,8 +148,10 @@ impl Mounted {
     pub fn saved(&self) -> Vec<String> {
         let recovery = self.directory.path().join("home/.lws/recovery");
         let saved = std::fs::read_dir(recovery).into_iter().flatten();
-        let saved = saved.map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap());
-        saved.collect()
+        let saved = saved.map(|f| f.unwrap().path());
+        let complete = saved.filter(|f| f.extension() != Some(OsStr::new("part")));
+        let content = complete.map(|f| std::fs::read_to_string(f).unwrap());
+        content.collect()
     }
 
     /// Waits until there are so many files in the recovery directory. Linux does not wait for the

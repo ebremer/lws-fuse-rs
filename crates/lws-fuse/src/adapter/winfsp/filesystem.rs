@@ -5,7 +5,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lws_fuse_core::vfs::{File, Info, Position, Vfs};
@@ -15,8 +15,8 @@ use winfsp_wrs::{
     CleanupFlags, CreateFileInfo, CreateOptions, DirInfo, FileAccessRights, FileAttributes,
     FileContextKind, FileContextMode, FileInfo, FileSystemInterface, NTSTATUS, PSecurityDescriptor,
     STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_INTERNAL_ERROR, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_SAME_DEVICE, STATUS_OBJECT_NAME_INVALID, SecurityDescriptor, U16CStr, U16CString,
-    U16String, VolumeInfo, WriteMode,
+    STATUS_OBJECT_NAME_INVALID, SecurityDescriptor, U16CStr, U16CString, U16String, VolumeInfo,
+    WriteMode,
 };
 
 use super::names;
@@ -36,13 +36,16 @@ pub struct FileSystem {
     pub security: SecurityDescriptor,
     /// What Explorer calls the drive.
     pub label: U16String,
+    /// The directories that are open, and some that have been closed since.
+    pub directories: Mutex<Vec<Weak<Open>>>,
 }
 
 /// An open file or directory.
 pub enum Open {
     File(File),
     Directory {
-        path: StoragePath,
+        /// Where it is. This changes when it is renamed, or one that it is in.
+        path: Mutex<StoragePath>,
         /// Its entries, since the last time they were read from the beginning.
         entries: Mutex<Arc<Vec<Shown>>>,
     },
@@ -51,7 +54,7 @@ pub enum Open {
 impl Open {
     fn directory(path: StoragePath) -> Self {
         Self::Directory {
-            path,
+            path: Mutex::new(path),
             entries: Mutex::default(),
         }
     }
@@ -59,7 +62,7 @@ impl Open {
     fn path(&self) -> StoragePath {
         match self {
             Self::File(file) => file.path(),
-            Self::Directory { path, .. } => path.clone(),
+            Self::Directory { path, .. } => lock(path).clone(),
         }
     }
 
@@ -76,10 +79,6 @@ impl Open {
 pub struct Context(Option<Arc<Open>>);
 
 impl Context {
-    fn new(open: Open) -> Self {
-        Self(Some(Arc::new(open)))
-    }
-
     fn open(&self) -> Result<&Open, NTSTATUS> {
         self.0.as_deref().ok_or(STATUS_INVALID_PARAMETER)
     }
@@ -140,7 +139,29 @@ impl FileSystem {
                 let info = self.run("look at", &path, self.vfs.info(file))?;
                 Ok(file_info(&path, &info))
             }
-            Open::Directory { path, .. } => self.stat("look at", path),
+            Open::Directory { .. } => self.stat("look at", &path),
+        }
+    }
+
+    fn context(&self, open: Open) -> Context {
+        let open = Arc::new(open);
+        if let Open::Directory { .. } = *open {
+            let mut directories = lock(&self.directories);
+            directories.retain(|directory| directory.strong_count() > 0);
+            directories.push(Arc::downgrade(&open));
+        }
+        Context(Some(open))
+    }
+
+    /// Notes for the open directories that what was at `from` is at `to` now. The open files know.
+    fn moved(&self, from: &StoragePath, to: &StoragePath) {
+        for directory in lock(&self.directories).iter().filter_map(Weak::upgrade) {
+            if let Open::Directory { path, .. } = &*directory {
+                let mut path = lock(path);
+                if let Some(now) = path.moved(from, to) {
+                    *path = now;
+                }
+            }
         }
     }
 
@@ -166,6 +187,10 @@ impl FileSystem {
         }
         Ok(shown)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Keeps a panic, which is a bug, from ending the process.
@@ -248,7 +273,7 @@ impl FileSystemInterface for FileSystem {
             } else {
                 Open::File(self.vfs.open(path))
             };
-            Ok((Context::new(open), info))
+            Ok((self.context(open), info))
         })
     }
 
@@ -267,7 +292,7 @@ impl FileSystemInterface for FileSystem {
                 Open::File(self.run("create", &path, self.vfs.create(path.clone()))?)
             };
             let info = self.info(&open)?;
-            Ok((Context::new(open), info))
+            Ok((self.context(open), info))
         })
     }
 
@@ -417,24 +442,33 @@ impl FileSystemInterface for FileSystem {
     /// Asked before something is deleted, which `cleanup` then does.
     const CAN_DELETE_DEFINED: bool = true;
     fn can_delete(&self, context: Context, _path: &U16CStr) -> Result<(), NTSTATUS> {
-        guarded("delete a file", || match context.open()? {
-            Open::Directory { path, .. } if path.is_root() => Err(STATUS_ACCESS_DENIED),
-            Open::Directory { path, .. } => self.run("delete", path, self.vfs.check_empty(path)),
-            Open::File(_) => Ok(()),
+        guarded("delete a file", || {
+            let open = context.open()?;
+            let path = open.path();
+            match open {
+                Open::Directory { .. } if path.is_root() => Err(STATUS_ACCESS_DENIED),
+                Open::Directory { .. } => self.run("delete", &path, self.vfs.check_empty(&path)),
+                Open::File(_) => Ok(()),
+            }
         })
     }
 
-    /// Not implemented yet (Phase 6 in `TODO.md`). Told that the new name is on another drive, many
-    /// programs copy the file and delete the original instead.
     const RENAME_DEFINED: bool = true;
     fn rename(
         &self,
-        _context: Context,
+        context: Context,
         _path: &U16CStr,
-        _new_path: &U16CStr,
-        _replace: bool,
+        new_path: &U16CStr,
+        replace: bool,
     ) -> Result<(), NTSTATUS> {
-        Err(STATUS_NOT_SAME_DEVICE)
+        guarded("rename a file", || {
+            let from = context.open()?.path();
+            let to = storage_path(new_path)?;
+            let renamed = self.vfs.rename(&from, &to, replace);
+            let now = self.run("rename", &from, renamed)?;
+            self.moved(&from, &now);
+            Ok(())
+        })
     }
 
     const READ_DIRECTORY_DEFINED: bool = true;
@@ -445,15 +479,16 @@ impl FileSystemInterface for FileSystem {
         mut add: impl FnMut(DirInfo) -> bool,
     ) -> Result<(), NTSTATUS> {
         guarded("list a directory", || {
-            let Open::Directory { path, entries } = context.open()? else {
+            let open = context.open()?;
+            let Open::Directory { entries, .. } = open else {
                 return Err(STATUS_INVALID_PARAMETER);
             };
             // Windows reads a directory in several calls, each going on after the entry `marker`.
             if marker.is_none() {
-                let fresh = Arc::new(self.entries(path)?);
-                *entries.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                let fresh = Arc::new(self.entries(&open.path())?);
+                *lock(entries) = fresh;
             }
-            let entries = entries.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let entries = lock(entries).clone();
             let seen = marker.and_then(|m| entries.iter().position(|e| *e.name == *m));
             let rest = entries.iter().skip(seen.map_or(0, |i| i + 1));
             for entry in rest {

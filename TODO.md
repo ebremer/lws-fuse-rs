@@ -9,8 +9,9 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0 and 2 to 5 are done: on Windows and Linux a storage can be mounted, read and changed,
-all but renaming, which is next (Phase 6). CI has not run yet (P0-2).
+**Status:** Phases 0 and 2 to 6 are done: on Windows and Linux a storage can be mounted, and files can be
+read, changed, renamed and moved. Next are authentication and the command line (Phase 7). CI has not run
+yet (P0-2).
 
 ---
 
@@ -102,7 +103,7 @@ Found by comparing its source with the Java client's.
 | G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Phase 1 |
 | G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Phase 1 |
 | G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Phase 1 |
-| G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Phase 1 |
+| G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Done here (P6-1): the patch is made here. Phase 1 for other users |
 | G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | Done (P2-3) |
 | G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | Done (P2-4) |
 | G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
@@ -146,7 +147,8 @@ came first.*
 - [ ] **P1-3** G3 and G4: don't replace a token under 10 s old; stop at `insufficient_scope`; try each
   challenge in order.
 - [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
-- [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link.
+- [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link. *Not needed here any more:
+  solved in P6-1.*
 - [ ] **P1-6** Update the pinned commit here.
 
 **Done when** each has a test there that fails without it. Phase 2 does not have to wait for this.
@@ -222,6 +224,8 @@ the `MoveResource` capability for Phase 6).
   *Beyond the Java client:*
   - *An upload that failed for now is tried again by itself, after 30 s at first and 15 min at most.*
   - *The copy is deleted once the upload has succeeded after all.*
+  - *It gets its name only once it is complete, so that a part is not taken for all if the program is ended
+    meanwhile. (Found in Phase 6, by running the tests under load.)*
   - *An upload that succeeded, but whose answer was lost, is recognized, and not taken for a conflict.*
   - *At unmount the copies are made before the uploads, as Windows may leave only seconds. A second Ctrl-C
     ends the wait.*
@@ -233,8 +237,7 @@ the `MoveResource` capability for Phase 6).
   handles that wrote. `Cleanup` can't report errors, so P4-4 is the only safety net on Windows. *A program
   that flushes the file does learn of a failure. `winfsp_wrs` would crash when the whole drive is flushed,
   so `filesystem.rs` has a context of its own. Windows cannot be told that a deletion failed either: the
-  file is simply still there, and the log says why. Until Phase 6, renaming is refused as if to another
-  drive, so that many programs copy the file instead.*
+  file is simply still there, and the log says why.*
 - [x] **P4-7** Not planned: Windows Defender opens each saved file some 15 times to read its first bytes,
   which was a request each time. The beginning of a file is now kept for 1.5 s, like its attributes: 4
   requests for a save instead of 19.
@@ -247,7 +250,7 @@ missing tests were added. The last one showed a WinFsp setting to be useless, wh
 
 *Checked on 2026-12-19 on `L:`, one upload per save: VS Code 1.106 itself, PowerShell, `cmd`, `robocopy`
 and Explorer's copy engine. For Notepad only the sequence of calls that the classic one makes was tried,
-not the program. The tests about renaming wait for Phase 6, and those about older drafts for Phase 8.*
+not the program. The tests about renaming came with Phase 6; those about older drafts wait for Phase 8.*
 
 ### Phase 5: Linux
 
@@ -255,11 +258,10 @@ not the program. The tests about renaming wait for Phase 6, and those about olde
   rename and an unlink while open. Use the synchronous `Filesystem` trait and answer from tokio tasks, as
   in the spike: the async API has only been stable since 0.21.0, released 2026-12-18. *A file's number
   follows from its path, so it is the same the next time, which some programs rely on. A rename moves the
-  numbers with Phase 6.*
+  numbers along (P6-4).*
 - [x] **P5-2** The full set of operations. `flush` can return an upload's error to `close()`, so it must.
-  Refuse `RENAME_EXCHANGE`; honor `RENAME_NOREPLACE`. *`rename` itself comes with Phase 6; until then it is
-  refused with `EXDEV`, so that `mv` copies. Extended attributes, links, locks across computers and devices
-  are left out (section 8).*
+  Refuse `RENAME_EXCHANGE`; honor `RENAME_NOREPLACE`. *`rename` itself came with Phase 6. Extended
+  attributes, links, locks across computers and devices are left out (section 8).*
 - [x] **P5-3** Create a missing mount directory; unmount on SIGINT and SIGTERM; explain how to clear a
   stale mount with `fusermount3 -u`. *A directory that was created is removed again. The program also ends
   when someone else unmounts it. One that is not empty is refused.*
@@ -281,23 +283,44 @@ Linux mount.
 others led to better tests, and to the removal of two pieces of code that were not needed.*
 
 *Checked on 2026-12-19 in WSL (Ubuntu 24.04, kernel 6.18) as an ordinary user: the shell, `cp`, `mv`, `rm`,
-`tar`, `rsync`, `vim` and Python, with one upload per save. `git` and `sed -i` need `rename`. Not tried: a
-desktop's file manager, and a kernel older than that. If programs still use a file when it is unmounted,
-that takes 5 s, a limit within `fuser`.*
+`tar`, `rsync`, `vim` and Python, with one upload per save. `git` and `sed -i` came with Phase 6. Not
+tried: a desktop's file manager, and a kernel older than that. If programs still use a file when it is
+unmounted, that takes 5 s, a limit within `fuser`.*
 
 ### Phase 6: rename and move
 
-- [ ] **P6-1** Move to another directory under the same name: patch the linkset's `up` link, if the
+- [x] **P6-1** Move to another directory under the same name: patch the linkset's `up` link, if the
   storage's `MoveResource` capability covers it in a version we know. Re-read once on `412`; follow a
-  server that gives the resource a new URI; copy if it refuses the move; `403` is an error.
-- [ ] **P6-2** Other renames: copy, then delete. Guess the media type again only if the old one was
-  evidently guessed.
-- [ ] **P6-3** Directory copies: at most 1000 entries, else `EXDEV`. Delete the original entry by entry,
-  never with `Depth: infinity`, which could remove members the listing didn't show.
-- [ ] **P6-4** Open files follow a rename, and a file replaced by one is never uploaded over it.
+  server that gives the resource a new URI; copy if it refuses the move; `403` is an error. *If the answer
+  is lost, the links tell whether it was moved. The patch is made here, not by `lws-client` (G6).*
+- [x] **P6-2** Other renames: copy, then delete. Guess the media type again only if the old one was
+  evidently guessed. *Beyond the Java client:*
+  - *A file that takes the place of another gets that one's media type, if its own was guessed. Otherwise
+    an editor that saves by renaming would change the type of a file with an unusual name.*
+  - *The original is only deleted if it is still the version that was copied (`If-Match`).*
+  - *If it cannot be deleted, the copy is deleted again, so that the file is not there twice: but only if
+    the server has refused and the original is certainly still there.*
+- [x] **P6-3** Directory copies: at most 1000 entries, else `EXDEV`. Delete the original entry by entry,
+  never with `Depth: infinity`, which could remove members the listing didn't show. *Eight files at a time,
+  and nothing is deleted before all is copied. If something cannot be copied, what was copied is deleted
+  again; the Java client leaves it. `mv` copies a larger directory itself; on Windows, renaming one fails
+  as if to another drive. There a rename may also take 10 minutes at most, which is WinFsp's limit.*
+- [x] **P6-4** Open files follow a rename, and a file replaced by one is never uploaded over it. *They can
+  be read and written while it goes on. A file that the server has never had is not copied: its first
+  upload goes to the new path. On Linux the inode numbers move along, and on Windows the open directories
+  do.*
 
 **Done when** the move and rename tests of `LWSClientTest` and `LWSFileSystemTest` pass, and Explorer can
 rename a folder.
+
+*The tests guard this: of 98 deliberate breakages, 89 were caught at first, and all but one after the tests
+were improved. The last one drops a check that the Linux kernel makes itself.*
+
+*Checked on 2026-12-19 with real programs. On `L:`, Explorer's own commands renamed a file, a folder and one
+with 300 files (1.4 s against the mock), and moved a folder into another and a file off the drive;
+PowerShell, `cmd`, `robocopy /MOVE`, .NET's `File.Replace` and `git` worked, too. In WSL: `mv`, `sed -i`,
+`perl -i`, `vim` with a backup by renaming, `rsync`, Python, and `git` with `commit`, `merge`, `gc`, `fsck`
+and `clone`. These were commands and not clicks: Explorer was driven through its scripting interface.*
 
 ### Phase 7: authentication and command line
 
@@ -356,7 +379,11 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   P4-5, for empty files only, so that it delays nothing else.*
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
-- [ ] **Copies lose the linkset's links** (C-24): send them with the creating `POST`.
+- [ ] **Copies lose the linkset's links** (C-24), and so do renamed files: send them with the creating
+  `POST`.
+- [ ] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
+  whether the name is taken. `mv` of 1001 files took 38 s against the mock; a directory that is renamed here
+  is not listed again for each.
 - [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
 
 ## 7. Risks

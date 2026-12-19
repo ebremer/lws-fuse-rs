@@ -300,41 +300,101 @@ async fn a_name_that_is_not_utf_8_is_refused() {
     assert_eq!(e.raw_os_error(), Some(libc::EILSEQ));
     let e = std::fs::create_dir(&path).unwrap_err();
     assert_eq!(e.raw_os_error(), Some(libc::EILSEQ));
+    server.put_file("/alice/a.txt", "a");
+    let e = std::fs::rename(mounted.path("a.txt"), &path).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EILSEQ));
     assert!(server.created().is_empty());
 }
 
-/// Renaming comes with Phase 6. Until then, programs that can are to copy the file.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_renamed_file_is_copied_by_programs_that_can() {
+async fn shell_commands_rename_files() {
     let server = MockServer::start().await;
-    server.put_file("/alice/old.txt", "content");
-    server.put_file("/alice/d/x.txt", "x");
+    server.put_file("/alice/old.txt", "content\n");
+    server.put_file("/alice/other.txt", "other\n");
+    server.put_file("/alice/d/x.txt", "x\n");
+    server.mkdir("/alice/empty/");
     let mounted = Mounted::new(&server.root(), &[]);
-    let refused = std::fs::rename(mounted.path("old.txt"), mounted.path("new.txt"));
-    assert_eq!(refused.unwrap_err().kind(), ErrorKind::CrossesDevices);
-    let [old, d] = ["old.txt", "d"].map(|name| {
+    let shown = shell(
+        &mounted,
+        "mv old.txt new.txt; mv -n new.txt other.txt 2> /dev/null || true; cat new.txt other.txt; \
+         mv -T d empty; mv empty e; cat e/x.txt; \
+         sed -i s/con/in/ new.txt; cat new.txt; mv new.txt e; ls -R",
+    );
+    let expected = "content\nother\nx\nintent\n.:\ne\nother.txt\n\n./e:\nnew.txt\nx.txt";
+    assert_eq!(shown, expected);
+    assert_eq!(server.text("/alice/e/new.txt").as_deref(), Some("intent\n"));
+}
+
+/// Calls `renameat2`, and returns the errno if it fails.
+fn rename_with(mounted: &Mounted, from: &str, to: &str, flags: u32) -> Option<i32> {
+    let [from, to] = [from, to].map(|name| {
         let path = mounted.path(name).into_os_string().into_encoded_bytes();
         std::ffi::CString::new(path).unwrap()
     });
     let here = libc::AT_FDCWD;
     // SAFETY: both paths end with a NUL, and live longer than the call.
-    let exchanged =
-        unsafe { libc::renameat2(here, old.as_ptr(), here, d.as_ptr(), libc::RENAME_EXCHANGE) };
-    let e = Error::last_os_error().raw_os_error();
-    assert_eq!(
-        (exchanged, e),
-        (-1, Some(libc::EINVAL)),
-        "copying is no way"
-    );
-    shell(
-        &mounted,
-        "mv old.txt new.txt; mv d e; mv -n new.txt newer.txt",
-    );
-    assert_eq!(server.text("/alice/newer.txt").as_deref(), Some("content"));
-    assert_eq!(server.text("/alice/e/x.txt").as_deref(), Some("x"));
-    for gone in ["/alice/old.txt", "/alice/new.txt", "/alice/d/"] {
-        assert!(!server.exists(gone), "{gone}");
+    let result = unsafe { libc::renameat2(here, from.as_ptr(), here, to.as_ptr(), flags) };
+    (result != 0).then(|| Error::last_os_error().raw_os_error().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_can_ask_not_to_replace_a_file() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "a");
+    server.put_file("/alice/b.txt", "b");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let rename = |from, to, flags| rename_with(&mounted, from, to, flags);
+    let kept = rename("a.txt", "b.txt", libc::RENAME_NOREPLACE);
+    assert_eq!(kept, Some(libc::EEXIST));
+    assert_eq!(rename("a.txt", "c.txt", libc::RENAME_NOREPLACE), None);
+    // To exchange them is not possible.
+    let exchanged = rename("c.txt", "b.txt", libc::RENAME_EXCHANGE);
+    assert_eq!(exchanged, Some(libc::EINVAL));
+    for (name, content) in [("b.txt", "b"), ("c.txt", "a")] {
+        let text = server.text(&format!("/alice/{name}"));
+        assert_eq!(text.as_deref(), Some(content), "{name}");
     }
+    assert!(!server.exists("/alice/a.txt"));
+}
+
+/// Some programs tell by the number whether a file is still the same one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_renamed_keeps_its_number() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/d/x.txt", "x");
+    server.put_file("/alice/y.txt", "y");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let shown = shell(
+        &mounted,
+        "exec 3<y.txt; stat -c %i d d/x.txt; mv d e; stat -c %i e e/x.txt; \
+         mv e/x.txt y.txt; stat -c %i y.txt; stat -L -c %i /dev/fd/3 || echo gone; \
+         echo new > e/x.txt; stat -c %i e/x.txt",
+    );
+    let numbers: Vec<_> = shown.lines().collect();
+    let [d, x, e, ex, y, replaced, new] = numbers[..] else {
+        panic!("{shown}");
+    };
+    assert_eq!((e, ex, y), (d, x, x));
+    assert_ne!(new, x, "another file where it was");
+    assert_ne!(replaced, x, "what it has replaced");
+}
+
+/// Both go on with the file that they have opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn those_who_use_a_file_are_not_confused_by_one_that_replaces_it() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "a\n");
+    server.put_file("/alice/b.txt", "b\n");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let shown = shell(
+        &mounted,
+        "exec 3>>b.txt 4<>a.txt; echo stale >&3; mv a.txt b.txt; echo more >&3; \
+         read line <&4; echo \"$line\"; echo appended >&4; exec 3>&- 4>&-; cat b.txt",
+    );
+    assert_eq!(shown, "a\na\nappended");
+    let text = server.text("/alice/b.txt");
+    assert_eq!(text.as_deref(), Some("a\nappended\n"));
+    assert!(!server.exists("/alice/a.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -427,6 +487,7 @@ async fn a_missing_fusermount_is_explained() {
     let server = MockServer::start().await;
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("mnt");
+    let _turn = common::turn::Turn::wait();
     let mut without = lws_fuse();
     let without = without.env("FUSERMOUNT_PATH", directory.path().join("missing"));
     let out = without.args(["mount", &server.root()]).arg(&at).output();

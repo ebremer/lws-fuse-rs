@@ -5,6 +5,7 @@ mod media_type;
 mod open_file;
 mod read_ahead;
 mod recovery;
+mod renaming;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{StreamExt, stream};
 use tempfile::TempDir;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::storage::{Attributes, Member, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
@@ -98,6 +100,9 @@ pub struct Vfs {
     recent: Mutex<Recent>,
     /// To be locked before the state of a file, where both are needed.
     files: Mutex<OpenFiles>,
+    /// Held while something is renamed, so that this is done one after the other. A rename waits for
+    /// uploads, so an upload must not wait for a rename.
+    renaming: AsyncMutex<()>,
     /// The directory for the local copies.
     spool: TempDir,
     /// Itself, for what it does later.
@@ -119,6 +124,7 @@ impl Vfs {
             mounted: SystemTime::now(),
             recent: Mutex::default(),
             files: Mutex::default(),
+            renaming: AsyncMutex::default(),
             spool,
             me: me.clone(),
         }))

@@ -20,8 +20,14 @@ pub enum ErrorKind {
     Exists,
     /// The resource changed on the server since it was read (HTTP 412).
     Changed,
-    /// The container is not empty, so it cannot be deleted.
+    /// The container is not empty, so it cannot be deleted or replaced.
     NotEmpty,
+    /// There is a directory where a file was to be put.
+    IsDirectory,
+    /// There is a file where a directory was expected.
+    NotDirectory,
+    /// Too much to be moved in one step. The program is to do it piece by piece, as if to another drive.
+    CrossesDevices,
     /// A malformed request or path (HTTP 400 or 415).
     Invalid,
     /// The resource is too large for the server (HTTP 413).
