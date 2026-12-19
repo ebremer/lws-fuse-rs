@@ -8,7 +8,7 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use super::Storage;
-use super::listing::{is_json, strings};
+use super::listing::{self, is_json, strings};
 use crate::{Error, ErrorKind, Result};
 
 /// A storage description, or else the JSON that a container is listed in. `application/lws+cid` and
@@ -87,7 +87,29 @@ impl Storage {
                 spec::CORE
             );
         }
+        self.check(&root.url).await?;
         Ok(root.url)
+    }
+
+    /// Makes sure that the root is there, as the description is public: some servers say that a
+    /// container does not exist to those who may not read it. Nothing could be done with it then.
+    async fn check(&self, root: &Url) -> Result<()> {
+        let listing = || self.get(root, Some(listing::ACCEPT), None);
+        match self.with_retries(listing).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let message = format!(
+                    "the storage has no {root}, or you may not see it. If you have access to \
+                     something in it, mount that"
+                );
+                Err(e.meaning(ErrorKind::NotFound, message))
+            }
+            // What is in it can still be found at its usual URL, or the failure may pass.
+            Err(e) => {
+                warn!("Cannot list {root}: {e}");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
     }
 
     /// What the storage that the root is in lets clients move. An error is one that may pass.

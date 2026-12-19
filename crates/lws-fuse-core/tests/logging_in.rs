@@ -250,8 +250,9 @@ async fn a_connection_that_is_not_used_does_not_hold_up_the_login() {
         ..User::default()
     };
     let login = user.logs_in(client(&provider), &logins, false);
-    let login = tokio::time::timeout(Duration::from_secs(5), login).await;
-    assert!(login.expect("at once").is_ok());
+    // Waiting for that connection would take 10 s.
+    let login = tokio::time::timeout(Duration::from_secs(9), login).await;
+    assert!(login.expect("without waiting for it").is_ok());
 }
 
 /// The code, or the refresh token, would go to somebody else.

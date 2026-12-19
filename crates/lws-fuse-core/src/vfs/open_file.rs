@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex as AsyncMutex;
@@ -62,6 +62,8 @@ pub(super) struct State {
     pub whole: bool,
     /// The failed attempts to upload it since the last one that succeeded.
     pub failures: u32,
+    /// When its changes were last kept for a later attempt, and how many they were.
+    kept: Option<(u64, Instant)>,
     /// How often an upload was put off. Only the last of them still counts.
     pub put_off: u64,
     /// Where the changes were saved when they could not be uploaded, and how many they were.
@@ -129,6 +131,7 @@ impl OpenFile {
             gone: false,
             whole: false,
             failures: 0,
+            kept: None,
             put_off: 0,
             rescued: Vec::new(),
         })
@@ -169,6 +172,19 @@ impl State {
     /// Whether there are changes to upload.
     pub fn is_changed(&self) -> bool {
         self.changes != self.uploaded && !self.gone
+    }
+
+    /// Notes that its changes could not be uploaded, and are kept for a later attempt.
+    pub fn is_kept(&mut self) {
+        self.kept = Some((self.changes, Instant::now()));
+    }
+
+    /// Whether it was tried less than `delay` ago to upload just these changes, in vain, and has not been
+    /// done since.
+    pub fn was_just_kept(&self, delay: Duration) -> bool {
+        let same = |(changes, _): &(u64, Instant)| *changes == self.changes && self.is_changed();
+        let kept = self.kept.filter(same);
+        kept.is_some_and(|(_, at)| at.elapsed() < delay)
     }
 
     /// Whether the change to upload is that the file is now empty. Programs often clear a file, or

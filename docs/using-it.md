@@ -1,0 +1,121 @@
+# Using a mounted storage
+
+```
+lws-fuse mount <URL> [MOUNT_POINT] [how to sign in]
+```
+
+The URL is that of a storage's description, or of any container in it, which is then all that you see. Use it as
+the server writes it. Only a `/` that is missing at the end is tried as well.
+
+The mount point is `L:` on Windows and `/tmp/lws` on Linux if you do not say. On Windows it can be a free drive
+letter, or a directory that does not exist yet; on Linux an empty directory, or one that does not exist yet.
+[Signing in](signing-in.md) explains the rest.
+
+Only you can use the mounted storage, besides the system and its administrators. Others on the computer would
+otherwise act in your name.
+
+## What happens on the server
+
+| You | The server is asked to |
+|---|---|
+| list a directory | list the container, page by page |
+| open and read a file | send the parts that are read, and more and more ahead while you go on |
+| save a file | replace it as a whole, when the program closes it |
+| create a file or a directory | create it in the container, and please use this name |
+| delete it | delete it; a directory only if it is empty |
+| move it to another directory | change where it is, if the server offers that; otherwise as for a new name |
+| give it a new name | store a copy under that name, and delete the original |
+
+A change is on the server when the program has closed the file. A program that wants to be sure can flush it (`fsync`,
+`FlushFileBuffers`). An empty file is held back for 2 seconds, since most programs create a file and only then write
+to it.
+
+## When something cannot be saved
+
+Your changes are not lost:
+
+- **The server cannot be reached, or fails.** The mount keeps your version, and you go on seeing it. It tries again
+  after 30 seconds, then less often, and whenever you save the file again. A copy is saved in `.lws/recovery` in
+  your home directory meanwhile, and deleted once the upload has succeeded.
+- **The server refuses it,** as you have no right to change it, or it is too large, or the storage is full. The same,
+  but it is not tried again by itself: save the file again, or open and close it after half a minute. Unmounting
+  tries it once more, too.
+- **Somebody else has changed the file since you opened it.** Then the server's version stays, and yours is only in
+  `.lws/recovery`, with the time (in UTC) and the path in its name. Compare them, and save what you want to keep.
+
+On Linux a program learns that saving has failed when it closes the file, though not every program looks: a shell
+does not for `echo … > file`. Windows has no way to tell it that, nor that a file could not be deleted. So look at
+what lws-fuse says if you are in doubt.
+
+This needs a server that sends strong `ETag`s, which LWS wants of them. Without those, the last one to save wins.
+
+## Names
+
+- **The server chooses.** LWS only lets a client suggest a name. If a new file gets another, it is shown under that
+  one, and lws-fuse says so. Many servers replace spaces and all but the simplest characters: `My notes.txt` can
+  become `My-notes.txt`.
+- That confuses programs that look for a file under the name they gave it. Some make one with a special name first
+  and rename it then. So if a server does not allow names like `notes.txt~`, vim leaves its backup copies behind,
+  and if it allows none that begin with a dot, `git` and `rsync` do not work there.
+- **Upper and lower case are different,** on Windows too.
+- **Windows does not allow** `: * ? " < > | \` in names, nor a space or a dot at the end. They are shown as similar
+  looking characters of a private range, as with other programs that use WinFsp, and are the right ones on the server.
+- A name that is too long for the system is left out of the list.
+
+## Renaming and moving
+
+To copy and delete is what LWS leaves for a new name. It takes time for large files, and what is linked to the file
+on the server (its metadata) stays behind with the original. The original is only deleted when the copy is complete,
+and if it is still the version that was copied.
+
+A directory is copied with everything in it, if that is not more than 1000 files and directories. With more, `mv` on
+Linux copies them one by one itself. On Windows the rename fails: create the new directory, and move the files there.
+
+A server that can move things to another directory does it in one step, however much is in it.
+
+On Windows everything else on the drive waits while a file or directory is being copied for a new name. With a
+large one and a slow connection that can take minutes. (This is how WinFsp works. On Linux only new files in the same
+directory have to wait.)
+
+## What there is not
+
+- **Permissions and owners.** Everything belongs to you, and what you may do turns out when the server is asked.
+  `chmod` and `chown` do nothing.
+- **Symbolic and hard links, extended attributes, and locks** that other computers would notice.
+- **Dates** that you set. The server has its own.
+- **The free space.** A very large one is shown, as the server does not say.
+
+Some servers store RDF, such as `.ttl` files, as data rather than as text. What you read back then says the same, but
+is written differently, and something that is not valid is refused.
+
+## How up to date it is
+
+Your own changes show at once. Those of others take a few seconds. A file that a program has open and has changed
+stays as it is for that program.
+
+## Unmounting
+
+Press Ctrl-C, or end the program (`SIGTERM`; on Linux `fusermount3 -u` does it, too). It first saves what is not
+uploaded in `.lws/recovery`, then uploads it, and deletes the copies of what has arrived. A second Ctrl-C ends it
+at once.
+
+If it is killed, changes of files that were still open are lost, but for a nameless copy in the directory for
+temporary files (`lws-fuse-…`). On Linux the mount point then says "Transport endpoint is not connected" until
+you run `fusermount3 -u` on it.
+
+## When something does not work
+
+Run it with more to read: `RUST_LOG=debug lws-fuse mount …` (in PowerShell `$env:RUST_LOG = 'debug'` first).
+
+| What you see | What it may be |
+|---|---|
+| "Permission denied" | You are not signed in, or have no right to do that. What lws-fuse says tells which |
+| "I/O error" | The server cannot be reached, has failed, or has answered something that makes no sense |
+| "File too large" | Larger than the server accepts |
+| "No space left on device", "There is not enough space on the disk" | The storage is full, or this computer is: large files are first put in its directory for temporary files |
+| "Stale file handle" | Somebody else has changed the file. Your version is in `.lws/recovery` |
+| "Function not implemented" | The server cannot do this |
+| It says that the storage has no such root, or you may not see it | You are signed in as somebody who has no right to read it. If you have access to a container in it, mount that |
+| It says that WinFsp is not installed | Install it from <https://winfsp.dev/> |
+| It says that `fusermount3` is missing | Install the package `fuse3` |
+| A sign-in that worked does not any more | The login may be over: mount the storage again, perhaps with `--log-in-again` |

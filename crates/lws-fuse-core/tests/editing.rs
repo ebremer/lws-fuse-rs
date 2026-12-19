@@ -595,7 +595,7 @@ async fn a_failed_upload_is_kept_and_saved_until_it_succeeds() {
     let failed = vfs.save_new("/docs.txt", "important").await;
     assert_eq!(kind(failed), Some(ErrorKind::Busy));
     assert!(!server.exists("/alice/docs.txt"));
-    assert_eq!(vfs.shown_while_failing("/docs.txt").await, "important");
+    assert_eq!(vfs.shown("/docs.txt").await, "important");
     assert_eq!(vfs.size("/docs.txt").await, Some(9));
     assert_eq!(vfs.names("/").await, ["docs.txt"]);
     assert_eq!(vfs.saved(), ["important"], "once");
@@ -607,6 +607,7 @@ async fn a_failed_upload_is_kept_and_saved_until_it_succeeds() {
     assert_eq!(vfs.saved(), ["important", "important edits"]);
 
     server.set(|s| s.write_status = None);
+    vfs.sync_all().await.unwrap();
     assert_eq!(vfs.shown("/docs.txt").await, "important edits");
     let text = server.text("/alice/docs.txt");
     assert_eq!(text.as_deref(), Some("important edits"));
@@ -614,14 +615,71 @@ async fn a_failed_upload_is_kept_and_saved_until_it_succeeds() {
     assert_eq!(server.created().len(), 1);
 }
 
-impl Mounted {
-    /// As [`shown`](Self::shown), where closing the file fails to upload the changes it has.
-    async fn shown_while_failing(&self, p: &str) -> String {
-        let file = self.open(path(p));
-        let text = self.text(&file).await;
-        self.close(&file).await.unwrap_err();
-        text
+/// Virus scanners do, each time that a file has been closed.
+#[tokio::test]
+async fn who_only_reads_a_file_does_not_start_another_attempt() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    server.set(|s| s.write_status = Some(403));
+    vfs.save_new("/a.txt", "a").await.unwrap_err();
+    for _ in 0..5 {
+        assert_eq!(vfs.shown("/a.txt").await, "a");
     }
+    assert_eq!(server.count_method("POST"), 1);
+    vfs.save("/a.txt", "b").await.unwrap_err();
+    assert_eq!(server.count_method("POST"), 2, "a change does");
+}
+
+/// Whoever wrote them could not save them, as somebody else still had the file open.
+#[tokio::test]
+async fn changes_made_since_the_last_attempt_are_kept_too() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    server.set(|s| s.write_status = Some(403));
+    vfs.save_new("/a.txt", "a").await.unwrap_err();
+    let (reader, writer) = (vfs.open(path("/a.txt")), vfs.open(path("/a.txt")));
+    vfs.write(&writer, " and b").await;
+    vfs.close(&writer).await.unwrap_err();
+    assert_eq!(vfs.saved(), ["a"]);
+    vfs.close(&reader).await.unwrap_err();
+    assert_eq!(vfs.saved(), ["a", "a and b"]);
+}
+
+/// Or the local copy would hide what others change from then on.
+#[tokio::test]
+async fn a_file_that_was_uploaded_after_all_is_not_kept() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    server.set(|s| s.write_status = Some(403));
+    vfs.save_new("/a.txt", "mine").await.unwrap_err();
+    server.set(|s| s.write_status = None);
+    let reader = vfs.open(path("/a.txt"));
+    vfs.sync(&reader).await.unwrap();
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("mine"));
+    vfs.close(&reader).await.unwrap();
+    drop(reader);
+    assert_eq!(vfs.copies(), 0);
+    server.put_file("/alice/a.txt", "theirs");
+    assert_eq!(vfs.shown("/a.txt").await, "theirs");
+}
+
+/// The other half of it: whoever has it open does not prevent one either.
+#[tokio::test]
+async fn an_attempt_that_is_due_while_a_file_is_open_is_made_when_it_is_closed() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::with(&server, MOMENT, MOMENT);
+    server.set(|s| s.write_status = Some(500));
+    let failed = vfs.create(path("/a.txt")).await.unwrap();
+    vfs.write(&failed, "a").await;
+    let reader = vfs.open(path("/a.txt"));
+    vfs.close(&failed).await.unwrap_err();
+    vfs.close(&reader).await.unwrap_err(); // the last one, so now it is kept
+    let reader = vfs.open(path("/a.txt"));
+    tokio::time::sleep(MOMENT * 3).await;
+    assert_eq!(server.count_method("POST"), 2);
+    server.set(|s| s.write_status = None);
+    vfs.close(&reader).await.unwrap();
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("a"));
 }
 
 #[tokio::test]
@@ -650,7 +708,7 @@ async fn however_often_an_upload_fails_there_is_one_next_attempt() {
     server.set(|s| s.write_status = Some(500));
     vfs.save_new("/a.txt", "a").await.unwrap_err();
     for _ in 0..2 {
-        vfs.shown_while_failing("/a.txt").await;
+        vfs.save("/a.txt", "a").await.unwrap_err();
     }
     assert_eq!(server.count_method("POST"), 3);
     server.set(|s| s.write_status = Some(403)); // not to be tried again by itself

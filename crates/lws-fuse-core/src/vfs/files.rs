@@ -306,6 +306,11 @@ impl Vfs {
         if !last && !changed {
             return Ok(());
         }
+        // Then this handle has changed nothing. Virus scanners look at each file that was changed, and
+        // another attempt would have them look again, without end.
+        if open.state().was_just_kept(self.options.retry_delay) {
+            return Ok(());
+        }
         if open.state().is_cleared() {
             self.upload_later(open, self.options.empty_delay);
             return Ok(());
@@ -443,8 +448,9 @@ impl Vfs {
         found.and_then(|f| f.media_type).unwrap_or_else(guess)
     }
 
-    /// Keeps changes that could not be uploaded. Whoever opens the file sees them, and closing it
-    /// uploads them, as does unmounting. If the failure may pass, it is also tried again in a while.
+    /// Keeps changes that could not be uploaded. Whoever opens the file sees them. They are uploaded
+    /// with the next change, when unmounting, or when someone closes the file after a while. If the
+    /// failure may pass, it is also tried again without that.
     async fn keep(&self, open: &Arc<OpenFile>, failure: &Error) {
         let (path, failures) = {
             let state = open.state();
@@ -460,6 +466,7 @@ impl Vfs {
             Ok((_, false)) => debug!("Still cannot upload {path}: {failure}"),
             Err(e) => error!("Cannot upload {path}: {failure}. The changes are kept, but: {e}"),
         }
+        open.state().is_kept();
         if matches!(failure.kind(), ErrorKind::Io | ErrorKind::Busy) {
             let doubled = 2u32.saturating_pow(failures.saturating_sub(1));
             let delay = self.options.retry_delay.saturating_mul(doubled);

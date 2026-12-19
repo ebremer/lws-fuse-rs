@@ -330,6 +330,9 @@ impl State {
         if resource.container {
             return Answer::status(409);
         }
+        if self.settings.versions_required && if_match.is_none() {
+            return Answer::status(428);
+        }
         self.versions += 1;
         resource.data = body;
         resource.media_type = text(request, CONTENT_TYPE).unwrap_or_default().to_owned();

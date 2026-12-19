@@ -92,6 +92,8 @@ pub struct Storage {
     authenticator: Option<Arc<dyn Authenticator>>,
     /// It was reported that the server wants some, if they carry none.
     reported: AtomicBool,
+    /// The server wants to be told which version a change replaces.
+    asks_for_versions: AtomicBool,
     /// The root of the mount, exactly as the server or the user named it.
     root: Url,
     options: Options,
@@ -156,6 +158,7 @@ impl Storage {
             client: client.build()?,
             authenticator,
             reported: AtomicBool::new(false),
+            asks_for_versions: AtomicBool::new(false),
             root,
             options,
             tree: navigation::Tree::default(),

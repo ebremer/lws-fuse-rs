@@ -380,6 +380,21 @@ async fn what_the_server_refuses_is_not_lost() {
     assert!(log.contains("Cannot upload /doc.txt"), "{log}");
 }
 
+/// Windows Defender looks at each new file once it is closed. If that started another upload, the file
+/// would be closed later once more, and be looked at again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_is_refused_is_not_tried_again_all_the_time() {
+    let server = MockServer::start().await;
+    let mut mounted = Mounted::new(&server.root(), &[]);
+    server.set(|s| s.write_status = Some(403));
+    let _ = std::fs::write(mounted.path("new.txt"), "important");
+    mounted.has_saved(1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sent = server.count_method("POST");
+    let log = mounted.stop();
+    assert!(sent <= 3, "{sent} uploads: {log}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_unmounts() {
     let server = MockServer::start().await;

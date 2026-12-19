@@ -9,9 +9,10 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0 and 2 to 7 are done, which is what the first release is to have: on Windows and Linux a
-storage can be mounted after signing in, and files can be read, changed, renamed and moved. Next are either
-servers of older drafts (Phase 8) or the release (Phase 10). CI has not run yet (P0-2).
+**Status:** Phases 0, 2 to 7 and 10 are done: on Windows and Linux a storage can be mounted after signing in, and
+files can be read, changed, renamed and moved. `scripts/release.sh` builds the files of a release; none has been
+published yet. Left are servers of older drafts (Phase 8), macOS (Phase 9), what is left for `lws-client`
+(Phase 1), and CI, which has not run yet (P0-2).
 
 ---
 
@@ -70,6 +71,7 @@ crates/lws-fuse/         binary: command line, the two adapters, signals
 crates/private-files/    files that only the user can read; the Windows part needs `unsafe`
 crates/lws-mock/         test-only mock LWS server and OpenID provider
 docs/                    for users
+scripts/                 to build a release
 ```
 
 Rules that follow from this:
@@ -111,7 +113,7 @@ Found by comparing its source with the Java client's.
 | G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
 | G10 | A `201` without `Location` is an error, though the resource exists | A save reported as failed | Done (P4-3) |
 | G11 | Self-issued JWTs are reused for up to 4 minutes, with the same `jti` | Servers that reject replays refuse the next exchange | Done here (P7-2) |
-| G12 | A token for a realm whose name is no `http(s)` URL, such as a URN, is always taken for one to something else | Such a storage cannot be signed in to | Phase 1: only possible there |
+| G12 | A token for a realm whose name is no `http(s)` URL, such as a URN, is always taken for one to something else | Such a storage cannot be signed in to | Phase 1: only possible there. Fixed on its branch `fix/rust-urn-realm`, not merged yet |
 
 ---
 
@@ -152,7 +154,9 @@ came first.*
 - [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
 - [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link. *Not needed here any more:
   solved in P6-1.*
-- [ ] **P1-7** G12: compare the realm with the token's `aud` as text, too.
+- [ ] **P1-7** G12: compare the realm with the token's `aud` as text, too. *Done on the branch
+  `fix/rust-urn-realm` of `lws-client` (`65fa09f`), to be reviewed there. Its Go, C#, Java, JavaScript and
+  Python clients have the same fault.*
 - [ ] **P1-6** Update the pinned commit here.
 
 **Done when** each has a test there that fails without it. Phase 2 does not have to wait for this.
@@ -383,15 +387,51 @@ against the mock.*
 
 ### Phase 10: release
 
-- [ ] **P10-1** Interop with real servers: `lws-server` first, then any server by other authors. The Java
-  client was never tested against one (its C-10). *Begun in Phase 7, see there. Still to do with
-  `lws-server`: the whole range of programs, Linux, moving on the server, and access rules.*
-- [ ] **P10-2** Check that the tests guard the fixes: break each of the main ones and see a test fail
-  (`cargo-mutants` could automate this).
-- [ ] **P10-3** Fault tests: server killed during an upload, full disk, token expiring mid-transfer,
-  several programs at once, a 5 GB file.
-- [ ] **P10-4** README and usage guide, adapted from the Java client's `docs/usage.md`.
-- [ ] **P10-5** Release binaries for Windows and Linux, with checksums and a third-party licence list.
+- [x] **P10-1** Interop with real servers: `lws-server` first, then any server by other authors. The Java
+  client was never tested against one (its C-10). *`lws-server`, and
+  [`lwsd`](https://github.com/linkedwebstorage/lwsd) 0.0.7 by Melvin Carvalho: see below. Others
+  that were found: his older `lws-server` of January 2026, and a plugin for an unreleased version of the
+  Community Solid Server.*
+- [x] **P10-2** Check that the tests guard the fixes: break each of the main ones and see a test fail
+  (`cargo-mutants` could automate this). *Done by hand in each phase since the fourth, and here: 12 breakages
+  of what is new, all but one caught; that one showed a check that was not needed.*
+- [x] **P10-3** Fault tests: server killed during an upload, full disk, token expiring mid-transfer,
+  several programs at once, a 5 GB file. *All as they should be, see below.*
+- [x] **P10-4** README and usage guide, adapted from the Java client's `docs/usage.md`. *`README.md`,
+  `docs/using-it.md` and, since Phase 7, `docs/signing-in.md`.*
+- [x] **P10-5** Release binaries for Windows and Linux, with checksums and a third-party licence list.
+  *`scripts/release.sh` builds them on either system, without CI. Each is one file that needs nothing but the
+  filesystem driver: the Linux one is linked statically (musl), the Windows one has the C runtime in it. No paths
+  of the computer that built them are left in them. The licence list has the licence files that each crate comes
+  with. Nothing is signed, so Windows may warn of an unknown publisher.*
+- [x] **P10-6** Not planned, found by P10-1 and P10-3:
+  - Both servers refuse to replace a file unless told which version (`428`). Saving over a file, and renaming
+    onto one, as most editors save, failed on them. The client now asks for the version and names it.
+  - When an upload had been refused, each program that only looked at the file started another one. Windows
+    Defender looks at every new file once it is closed, so there were 50 a second, without end. Now only a change
+    does, or closing the file after half a minute.
+  - A storage whose root the user may not see was mounted, and then nothing worked in it. Now lws-fuse says so.
+
+*Checked on 2026-12-19, on Windows 11 and on Ubuntu 24.04 in WSL, each time with a look at what a fresh mount
+shows:*
+
+- *Programs, on both servers: PowerShell, cmd, Explorer (scripted), robocopy, `File.Replace`, zip, VS Code, git;
+  sed, perl, vim, Python, tar, rsync, git with branches, merges, `gc` and clones; 6 and 8 programs at once.
+  Everything works that does not depend on a name the server changes (see Risks).*
+- *Access rules (WAC) on `lws-server`: folders that can only be read, only be added to, changed, or not be seen.
+  What is refused is reported, and nothing is lost: not when moving something out of or into such a folder, nor when
+  renaming one with a member that is not shown.*
+- *A server killed during an upload of 60 MB: uploaded by itself 30 s later. Transfers of 45 s with tokens for 35 s.
+  No room in the directory for temporary files, a file too large for the server, and a full storage: the program
+  gets the right error, and once there is room everything goes on.*
+- *5 GB up and down again, to the mock on the same computer: 28 s and 44 s on Windows, 54 s and 49 s on Linux, with
+  at most 30 MB of memory.*
+- *WinFsp's lock (see Risks): renaming 10 MB at 2 MB/s took 9.9 s, for which everything else on the drive waited,
+  even reads of open files. Uploads and downloads hold up nobody (60 ms at most). On Linux only new files in the same
+  directory waited.*
+
+*Not checked: SAML and `cid` against a real server, signing in to `lwsd`, moving files with Linux file managers,
+Notepad, and a computer without WinFsp.*
 
 ---
 
@@ -410,6 +450,11 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 - [ ] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. `mv` of 1001 files took 38 s against the mock; a directory that is renamed here
   is not listed again for each.
+- [ ] **Remember the name that was asked for.** Programs look for a file under the name they gave it, and fail if
+  the server has chosen another. The mount could answer to both for as long as it runs. But `.git` would then work
+  today, and be `r-git` after the next mount. So a lasting place for the names is needed, such as the linkset.
+- [ ] **Renaming without holding up the drive** on Windows: answer at once, and copy in the background. Failures
+  could then only be logged.
 - [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
 
 ## 7. Risks
@@ -420,10 +465,13 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   `chrono`, to convert file times, and `registry`, at build time only. Neither has a known vulnerability;
   `deny.toml` ignores exactly those two notices. Only `adapter/winfsp.rs` uses it, so replacing it stays a
   contained job.
-- **WinFsp locks the namespace** during create, delete and rename, so one slow request can stall others.
-  Measure in P10-3.
-- **Everything so far, server included, has one author.** Passing our own mocks proves consistency, not
-  conformance; P10-1 matters.
+- **WinFsp locks the whole drive** during a rename. One that has to copy holds up everything else for as long
+  (measured in P10-3).
+- **Servers change names.** `lws-server` and `lwsd` replace all but the simplest characters, and neither decodes
+  the percent-encoding that `Slug` has for the others (RFC 5023, 9.7.1): `é` becomes `C3-A9` or `C3A9`. `lwsd` also
+  allows no name that begins with a dot. Programs that look for a file under the name they gave it then fail: vim
+  leaves its backups behind, and on `lwsd` git and rsync do not work. The drafts may drop `Slug` altogether.
+- **Only two servers were tried,** and one of them has the same author as this client.
 
 ## 8. Out of scope
 

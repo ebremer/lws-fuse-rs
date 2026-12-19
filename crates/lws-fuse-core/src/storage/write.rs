@@ -16,12 +16,15 @@ use tokio::io::AsyncReadExt;
 use tracing::{debug, warn};
 
 use super::Storage;
+use super::moving::status;
 use super::request::Twice;
 use crate::path::name_of;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// How much of a file to send at once.
 const PIECE: usize = 64 * 1024;
+/// How often to try to replace a file that someone else keeps changing.
+const OVERWRITES: usize = 3;
 
 /// What an upload has to find on the server. It fails otherwise, instead of overwriting what someone
 /// else has put there.
@@ -90,7 +93,11 @@ impl Storage {
             let Some(url) = self.url_of(path).await? else {
                 break;
             };
-            match self.replace(path, &url, source, media_type, expected).await {
+            let replaced = match expected {
+                Expected::Anything => self.overwrite(path, &url, source, media_type).await,
+                _ => self.replace(path, &url, source, media_type, expected).await,
+            };
+            match replaced {
                 Err(e) if e.kind() == ErrorKind::NotFound => self.tree.forget(path),
                 result => return result,
             }
@@ -103,6 +110,39 @@ impl Storage {
             return Err(Error::new(ErrorKind::Changed, message));
         }
         self.create(path, New::File { source, media_type }).await
+    }
+
+    /// Replaces the content of the resource at `url`, whatever it is.
+    ///
+    /// A server can insist on being told which version that is (`428`, RFC 6585), so that nobody
+    /// overwrites by mistake what they have not seen. This is no mistake, so it is told the one that it
+    /// has at the moment.
+    async fn overwrite(
+        &self,
+        path: &StoragePath,
+        url: &Url,
+        source: &Path,
+        media_type: &str,
+    ) -> Result<Stored> {
+        if !self.asks_for_versions.load(Ordering::Relaxed) {
+            let anything = &Expected::Anything;
+            match self.replace(path, url, source, media_type, anything).await {
+                // From now on it is told at once, instead of being sent everything twice.
+                Err(e) if status(&e) == Some(428) => {
+                    self.asks_for_versions.store(true, Ordering::Relaxed);
+                }
+                result => return result,
+            }
+        }
+        let mut left = OVERWRITES;
+        loop {
+            left -= 1;
+            let current = Expected::version(self.head(url).await?.etag.as_deref());
+            match self.replace(path, url, source, media_type, &current).await {
+                Err(e) if e.kind() == ErrorKind::Changed && left > 0 => {}
+                result => return result,
+            }
+        }
     }
 
     /// Replaces the content of the resource at `url`.

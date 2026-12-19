@@ -117,6 +117,8 @@ pub struct Settings {
     pub etag_on_writes: bool,
     /// Answer every `POST` and `PUT` with this status, and store nothing.
     pub write_status: Option<u16>,
+    /// Refuse with `428` a `PUT` that does not say which version it replaces.
+    pub versions_required: bool,
     /// Answer every `DELETE` with this status, and delete nothing.
     pub delete_status: Option<u16>,
     /// Refuse a `POST` to the container at this path with `405`.
@@ -167,6 +169,7 @@ impl Default for Settings {
             location_origin: None,
             etag_on_writes: true,
             write_status: None,
+            versions_required: false,
             delete_status: None,
             refuse_post_to: None,
             delete_members_too: false,
@@ -427,6 +430,13 @@ impl MockServer {
     pub fn fail_after(&self, answered: usize, failure: Failure) {
         let mut failures = vec![Some(failure)];
         failures.resize(answered + 1, None);
+        self.state().failures = failures;
+    }
+
+    /// Makes the next requests fail in this order, or answers those for which this is `None`.
+    pub fn plan(&self, failures: impl IntoIterator<Item = Option<Failure>>) {
+        let mut failures: Vec<_> = failures.into_iter().collect();
+        failures.reverse();
         self.state().failures = failures;
     }
 

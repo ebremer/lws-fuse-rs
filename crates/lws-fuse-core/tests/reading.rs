@@ -632,10 +632,32 @@ async fn a_storage_description_leads_to_its_root() {
     assert_eq!(storage.root().as_str(), server.root(), "an unknown version");
 }
 
+/// The description is public. `lws-server` says that the root does not exist to who may not read it.
+#[tokio::test]
+async fn a_storage_whose_root_is_hidden_is_not_opened() {
+    let server = MockServer::start().await;
+    server.remove(ROOT);
+    let hidden = open(&server.description()).await.map(drop).unwrap_err();
+    assert_eq!(hidden.kind(), ErrorKind::NotFound);
+    let message = hidden.to_string();
+    assert!(message.contains("you may not see it"), "{message}");
+}
+
+/// Its members can be found without a listing.
+#[tokio::test]
+async fn a_storage_whose_root_cannot_be_listed_is_opened() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "a");
+    server.fail_after(1, Failure::Status(403));
+    let storage = open(&server.description()).await.unwrap();
+    assert_eq!(read(&storage, "/a.txt", 0, 10).await.unwrap(), "a");
+}
+
 #[tokio::test]
 async fn a_root_is_used_exactly_as_the_description_names_it() {
     let server = MockServer::start().await;
     let unslashed = server.root().trim_end_matches('/').to_owned();
+    server.add("/alice", None);
     server.set(|s| s.description_root = Some(unslashed.clone()));
     let storage = open(&server.description()).await.unwrap();
     assert_eq!(storage.root().as_str(), unslashed);

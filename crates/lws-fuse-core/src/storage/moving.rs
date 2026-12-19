@@ -188,7 +188,7 @@ impl Storage {
 }
 
 /// The status that the server has answered with, if it has answered.
-fn status(error: &Error) -> Option<u16> {
+pub(super) fn status(error: &Error) -> Option<u16> {
     Some(error.request()?.http_error()?.status.as_u16())
 }
 

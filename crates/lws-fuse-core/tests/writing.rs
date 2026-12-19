@@ -306,6 +306,51 @@ fn a_weak_etag_is_no_condition() {
     assert_eq!(Expected::version(Some("\"1\"")), strong);
 }
 
+/// `lws-server` does, for one.
+#[tokio::test]
+async fn a_server_that_asks_which_version_is_replaced_is_told() {
+    let server = MockServer::start().await;
+    server.set(|s| s.versions_required = true);
+    server.put_file("/alice/a.txt", "theirs");
+    server.put_file("/alice/b.txt", "theirs");
+    let client = Client::of(&server);
+    let stored = client.saved("/a.txt", "mine", &Expected::Anything).await;
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("mine"));
+    client.saved("/a.txt", "next", &version(&stored)).await;
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("next"));
+
+    client.saved("/b.txt", "mine", &Expected::Anything).await;
+    assert_eq!(server.text("/alice/b.txt").as_deref(), Some("mine"));
+    let sent = server.count("PUT /alice/b.txt");
+    assert_eq!(sent, 1, "it was known by then that the server asks");
+}
+
+/// The version that the server was told is not the current one any more when the upload arrives.
+#[tokio::test]
+async fn a_file_to_be_overwritten_may_change_until_then() {
+    for (refusals, arrives) in [(2, true), (3, false)] {
+        let server = MockServer::start().await;
+        server.set(|s| s.versions_required = true);
+        server.put_file("/alice/a.txt", "theirs");
+        let client = Client::of(&server);
+        client.names("/").await;
+        // After this the client knows that it has to ask before each upload.
+        client.saved("/a.txt", "first", &Expected::Anything).await;
+        // It asks for the version each time, and is then told that this is not the one any more.
+        let late = [None, Some(Failure::Status(412))];
+        server.plan(late.iter().cloned().cycle().take(2 * refusals));
+        let second = client.upload("/a.txt", "second", &Expected::Anything).await;
+        let content = server.text("/alice/a.txt");
+        if arrives {
+            second.unwrap();
+            assert_eq!(content.as_deref(), Some("second"));
+        } else {
+            assert_eq!(second.unwrap_err().kind(), ErrorKind::Changed);
+            assert_eq!(content.as_deref(), Some("first"));
+        }
+    }
+}
+
 /// LWS requires one only on the answers to `GET` and `HEAD`.
 #[tokio::test]
 async fn an_etag_missing_after_a_change_is_asked_for() {

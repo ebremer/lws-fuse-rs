@@ -102,6 +102,19 @@ async fn a_file_that_replaces_another_only_replaces_its_content() {
     assert_eq!(vfs.names("/").await, ["data"]);
 }
 
+/// As many editors save.
+#[tokio::test]
+async fn a_file_is_replaced_on_a_server_that_asks_which_version() {
+    let server = MockServer::start().await;
+    server.set(|s| s.versions_required = true);
+    server.put_file("/alice/a.txt", "old");
+    server.put_file("/alice/a.tmp", "new");
+    let vfs = Mounted::of(&server);
+    rename(&vfs, "/a.tmp", "/a.txt").await.unwrap();
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("new"));
+    assert!(!server.exists("/alice/a.tmp"));
+}
+
 #[tokio::test]
 async fn what_cannot_be_renamed_stays_as_it_is() {
     let server = MockServer::start().await;
