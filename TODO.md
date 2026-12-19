@@ -9,10 +9,9 @@ mounts an LWS storage as a local drive. It is the Rust counterpart of the Java c
 Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the newest commit on
 `main` when this was written, 2026-12-19).
 
-**Status:** Phases 0, 2 to 7 and 10 are done: on Windows and Linux a storage can be mounted after signing in, and
+**Status:** Phases 0 to 7 and 10 are done: on Windows and Linux a storage can be mounted after signing in, and
 files can be read, changed, renamed and moved. `scripts/release.sh` builds the files of a release; none has been
-published yet. Left are servers of older drafts (Phase 8), macOS (Phase 9), and what is left for `lws-client`
-(Phase 1).
+published yet. Left are servers of older drafts (Phase 8) and macOS (Phase 9).
 
 ---
 
@@ -104,10 +103,10 @@ Found by comparing its source with the Java client's.
 |---|---|---|---|
 | G1 | Its timeout (30 s by default) covers the whole request, body included. Passing your own `reqwest` client avoids that, but turns off its per-hop redirects | Large transfers are cut off | Done here (P2-3): its limit is out of the way, ours is on silence |
 | G2 | A streamed body can't be replayed: after a `401` it is not retried, and the refused token stays cached | Large saves fail when a token is revoked | Done here (P4-2, P7-9): the token is replaced as the refusal says, then the upload is sent again |
-| G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Done here (P7-7). Phase 1 for other users |
-| G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Done here (P7-2). Phase 1 for other users |
-| G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Done here (P7-2). Phase 1 for other users |
-| G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Done here (P6-1): the patch is made here. Phase 1 for other users |
+| G3 | A refused token is always exchanged again, however new, even for `insufficient_scope` | Browsing files you may not read hammers the authorization server | Done here (P7-7). For other users P1-3 |
+| G4 | Only the first `resource_metadata` challenge of a `401` is tried | Fails where a later one would work | Done here (P7-2). For other users P1-3 |
+| G5 | A URL outside its realm URI (say, a URN realm) gets its token for one retry only | A refused request and a token exchange for *every* request | Done here (P7-2). For other users P1-4 |
+| G6 | The move patch doesn't `test` the context's `anchor`, and gives up if the first matching context has no `up` | Moves needlessly become copies | Done here (P6-1): the patch is made here. For other users P1-5 |
 | G7 | No retry on `429`, `503` or a dropped connection | Passing faults become I/O errors | Done (P2-3) |
 | G8 | One member without a usable `id` fails the whole listing | One bad entry hides a directory | Done (P2-4) |
 | G9 | Pages are followed to any origin, and a fixed bearer token without a realm goes to any URL | Token leak | Done (P2-4, P7-1) |
@@ -149,16 +148,24 @@ came first.*
   more: solved here in P2-3.*
 - [x] **P1-2** G2: a replayable file body, reopened for each attempt. *Not needed any more: solved here in
   P4-2.*
-- [ ] **P1-3** G3 and G4: don't replace a token under 10 s old; stop at `insufficient_scope`; try each
-  challenge in order.
-- [ ] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096).
-- [ ] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link. *Not needed here any more:
-  solved in P6-1.*
+- [x] **P1-3** G3 and G4: don't replace a token under 10 s old; stop at `insufficient_scope`; try each
+  challenge in order. *There the first token that is refused is replaced at once, however new, as the contract of
+  `lws-client` wants it: it can have been revoked. Its replacement is not, for 10 s.*
+- [x] **P1-4** G5: remember which token a URL's `401` led to (bounded; Java keeps 4096). *There each URL costs a
+  token request of its own first, with which the authorization server confirms its realm (Realm Binding in the
+  security considerations of the LWS OAuth Profile). `Access` here saves that for further URLs of an origin
+  that has got a token for the realm already.*
+- [x] **P1-5** G6: `test` the `anchor`, and skip contexts without an `up` link. *There only if the linkset has no
+  `ETag`, which makes the test unnecessary. Not needed here any more: solved in P6-1.*
 - [x] **P1-7** G12: compare the realm with the token's `aud` as text, too. *Done for Rust (`65fa09f` in
   `lws-client`). Its Go, C#, Java, JavaScript and Python clients have the same fault.*
-- [x] **P1-6** Update the pinned commit here. *To `65fa09f`, for P1-7. P1-3 to P1-5 will need it again.*
+- [x] **P1-6** Update the pinned commit here. *To `39782b1`, with all of this.*
 
 **Done when** each has a test there that fails without it. Phase 2 does not have to wait for this.
+
+*Only the Rust client of `lws-client` has P1-3 to P1-5. Its contract, `design/client-api.md`, says that the others
+may do the same. The tests there guard this: of 22 deliberate breakages, 21 were caught, and the other led to
+simpler code.*
 
 ### Phase 2: storage layer, reading
 
