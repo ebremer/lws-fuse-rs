@@ -60,6 +60,8 @@ cargo build --release
 ```
 
 That makes `target/release/lws-fuse`. `cargo test` tries it against a server of its own, `lws-mock`, on real mounts.
+`scripts/check.sh` does that and all other checks, on Windows also for Linux, in WSL. They run on your own computer
+only, so run them before you push.
 `scripts/release.sh` builds what a release consists of: one archive for Windows, in Git Bash, and one for Linux that
 runs on every distribution. [TODO.md](TODO.md) has the plan, the design, and what was checked how.
 

@@ -11,8 +11,8 @@ Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the n
 
 **Status:** Phases 0, 2 to 7 and 10 are done: on Windows and Linux a storage can be mounted after signing in, and
 files can be read, changed, renamed and moved. `scripts/release.sh` builds the files of a release; none has been
-published yet. Left are servers of older drafts (Phase 8), macOS (Phase 9), what is left for `lws-client`
-(Phase 1), and CI, which has not run yet (P0-2).
+published yet. Left are servers of older drafts (Phase 8), macOS (Phase 9), and what is left for `lws-client`
+(Phase 1).
 
 ---
 
@@ -127,9 +127,9 @@ say what must hold.
 
 - [x] **P0-1** Workspace and crates as in section 3; `rustfmt`, `clippy -D warnings`, `cargo-deny` for
   licences and advisories (`deny.toml`), and the `Cargo.lock`.
-- [ ] **P0-2** CI on Windows and Linux. `winfsp_wrs` reads WinFsp's install path from the registry at
-  *build* time, so the Windows job must install WinFsp before building. *Written
-  (`.github/workflows/ci.yml`), and each of its commands passes here; it runs at the first push.*
+- [x] **P0-2** Checks on Windows and Linux: format, clippy, tests, the oldest Rust we support, licences and
+  advisories. *`scripts/check.sh` does them all on this computer, for Linux in WSL, and is to be run before each
+  push. At first they were a GitHub workflow, which never ran.*
 - [x] **P0-3** Delay-load `winfsp-x64.dll` (`build.rs`: `/DELAYLOAD` and `delayimp`, as in the spike),
   so that a machine without WinFsp gets a clear message rather than a loader error. *Checked in the
   program's import tables, with and without `build.rs`; not tried on a machine without WinFsp.*
@@ -137,7 +137,7 @@ say what must hold.
   `LWSFileSystem.errno`); logging to stderr with `tracing`.
 - [x] **P0-5** Linux spike: the same throwaway filesystem on `fuser`, in WSL. *Results in section 2.*
 
-**Done when** CI is green on both systems and the Linux spike mounts.
+**Done when** the checks pass on both systems and the Linux spike mounts.
 
 ### Phase 1: changes in `lws-client`
 
@@ -272,9 +272,8 @@ not the program. The tests about renaming came with Phase 6; those about older d
 - [x] **P5-3** Create a missing mount directory; unmount on SIGINT and SIGTERM; explain how to clear a
   stale mount with `fusermount3 -u`. *A directory that was created is removed again. The program also ends
   when someone else unmounts it. One that is not empty is refused.*
-- [x] **P5-4** Live mount tests in CI, on Linux and Windows, against `lws-mock`. *What holds on both systems
-  is in `crates/lws-fuse/tests/mount.rs`, the rest in `windows.rs` and `linux.rs`. CI itself still waits
-  for P0-2.*
+- [x] **P5-4** Live mount tests, on Linux and Windows, against `lws-mock`. *What holds on both systems
+  is in `crates/lws-fuse/tests/mount.rs`, the rest in `windows.rs` and `linux.rs`.*
 - [x] **P5-5** Not planned, found by the live tests: on Linux a program passes its open files on to those it
   starts, and each of them closes them.
   - *Closing a file waits for an upload that another close has started, and reports whether it succeeded.*
@@ -399,7 +398,7 @@ against the mock.*
 - [x] **P10-4** README and usage guide, adapted from the Java client's `docs/usage.md`. *`README.md`,
   `docs/using-it.md` and, since Phase 7, `docs/signing-in.md`.*
 - [x] **P10-5** Release binaries for Windows and Linux, with checksums and a third-party licence list.
-  *`scripts/release.sh` builds them on either system, without CI. Each is one file that needs nothing but the
+  *`scripts/release.sh` builds them on either system. Each is one file that needs nothing but the
   filesystem driver: the Linux one is linked statically (musl), the Windows one has the C runtime in it. No paths
   of the computer that built them are left in them. The licence list has the licence files that each crate comes
   with. Nothing is signed, so Windows may warn of an unknown publisher.*
