@@ -513,6 +513,9 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
     more. It is called `.partial` then. That is the price, and why smaller files are still downloaded.*
   - *The tests guard this: of 69 deliberate breakages, 50 were caught at first, and 16 after more tests were added. One showed
     a rule that was not needed, and two make no difference but for time.*
+  - *One byte in a file of 1 GB, on a Halcyon on the same computer, until the file is closed: 1.7 s instead of 12 s on Linux,
+    and 1.2 s instead of 22 s on Windows. Checked on 2026-12-20 with Halcyon, on both systems and in storages of all three
+    kinds: files of 60 MB, also changed in mapped memory, a database, JSON and Turtle. None was downloaded whole.*
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
 - [x] **Copies lose the linkset's links** (C-24), and so do renamed files. *What is renamed keeps the links now that
