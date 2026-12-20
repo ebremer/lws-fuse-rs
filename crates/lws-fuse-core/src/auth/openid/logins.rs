@@ -2,17 +2,12 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use fs4::{FileExt, TryLockError};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use super::Client;
-
-/// How long another program may take that uses the file.
-const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A file with the refresh tokens of logins, which get new ID tokens without the user. Many providers
 /// accept each of them only once, and issue another one then. So this program has a file of its own, and
@@ -41,7 +36,7 @@ impl Logins {
 
     /// Waits until nobody else uses the file. If it cannot be locked at all, this goes on without.
     pub(super) async fn lock(&self) -> Locked<'_> {
-        let lock = self.acquire().await;
+        let lock = super::super::lock_beside(&self.file).await;
         let lock = lock.inspect_err(|e| {
             let name = self.file.display();
             warn!("Cannot keep other programs from using {name} at the same time: {e}");
@@ -49,31 +44,6 @@ impl Logins {
         Locked {
             logins: self,
             _lock: lock.ok(),
-        }
-    }
-
-    async fn acquire(&self) -> io::Result<File> {
-        // Not the file itself, which is replaced whenever something is saved.
-        let mut name = self.file.clone().into_os_string();
-        name.push(".lock");
-        let name = PathBuf::from(name);
-        if let Some(directory) = name.parent() {
-            private_files::create_dir_all(directory)?;
-        }
-        let file = match private_files::create_new(&name) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                File::options().write(true).open(&name)?
-            }
-            created => created?,
-        };
-        let started = Instant::now();
-        loop {
-            match FileExt::try_lock(&file) {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) if started.elapsed() < PATIENCE => {}
-                Err(e) => return Err(e.into()),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -123,6 +93,7 @@ impl Locked<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn client(issuer: &str, id: &str) -> Client {
         Client {

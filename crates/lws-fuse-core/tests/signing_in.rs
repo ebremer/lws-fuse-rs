@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lws_client::Url;
 use lws_client::crypto::SigningKey;
-use lws_fuse_core::auth::{Access, FixedToken, SamlAssertion, SelfIssued};
+use lws_fuse_core::auth::{Access, FixedToken, Recipients, SamlAssertion, SelfIssued};
 use lws_fuse_core::storage::{Expected, Options, Storage};
 use lws_fuse_core::{ErrorKind, Result, StoragePath};
 use lws_mock::{MockProvider, MockServer, Protection, claims};
@@ -337,4 +337,113 @@ async fn a_token_from_elsewhere_is_never_exchanged() {
         assert_eq!(kind(listed), refused);
     }
     assert!(provider.requests().is_empty());
+}
+
+// ---------------------------------------------------------------------- where an ID token or assertion goes
+
+/// An assertion, which any authorization server that gets it could use itself, as it could an ID token.
+struct Assertion {
+    directory: TempDir,
+}
+
+impl Assertion {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("assertion.xml"), "<a/>").unwrap();
+        Self { directory }
+    }
+
+    fn noted(&self) -> PathBuf {
+        self.directory
+            .path()
+            .join(".lws/authorization-servers.json")
+    }
+
+    fn access(&self, only: Option<&MockProvider>) -> Access {
+        let file = self.directory.path().join("assertion.xml");
+        let saml = SamlAssertion::in_file(&file).unwrap();
+        let recipients = Recipients::of_assertions(self.noted(), &file).unwrap();
+        let only = only.map(|provider| url(&provider.issuer()));
+        Access::confined(saml, only, recipients)
+    }
+
+    /// The servers that have had it.
+    fn had(&self) -> Vec<String> {
+        let noted = std::fs::read(self.noted()).unwrap();
+        let noted: serde_json::Value = serde_json::from_slice(&noted).unwrap();
+        let (_, had) = noted.as_object().unwrap().iter().next().unwrap();
+        serde_json::from_value(had.clone()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_assertion_goes_to_the_first_authorization_server_and_others_only_if_the_user_says_so() {
+    let assertion = Assertion::new();
+    let (mine, my_server) = protected().await;
+    assert!(open(&mine, assertion.access(None)).await.is_ok());
+    assert_eq!(assertion.had(), [my_server.issuer()]);
+
+    let (theirs, their_server) = protected().await;
+    let refused = open(&theirs, assertion.access(None)).await;
+    let refused = refused.err().unwrap();
+    assert_eq!(refused.kind(), ErrorKind::Forbidden);
+    let advice = format!("--auth-server {}", their_server.issuer());
+    assert!(refused.to_string().contains(&advice), "{refused}");
+    assert!(their_server.requests().is_empty(), "nothing was sent there");
+
+    let approved = assertion.access(Some(&their_server));
+    let storage = open(&theirs, approved).await.unwrap();
+    assert_eq!(read(&storage, "/d/f1.txt").await.unwrap(), "content");
+    assert_eq!(assertion.had(), [my_server.issuer(), their_server.issuer()]);
+    for server in [&mine, &theirs] {
+        assert!(open(server, assertion.access(None)).await.is_ok());
+    }
+    // A key is only good for the server it was signed for, so it goes wherever a storage says.
+    assert!(open(&theirs, access()).await.is_ok());
+}
+
+#[tokio::test]
+async fn of_the_authorization_servers_that_a_storage_names_the_one_that_has_had_it_is_used() {
+    let assertion = Assertion::new();
+    let (server, first) = protected().await;
+    assert!(open(&server, assertion.access(None)).await.is_ok());
+    let other = MockProvider::start().await;
+    other.set(|s| s.realm = Some(server.root()));
+    change(&server, |p| p.servers.insert(0, other.issuer()));
+    let before = first.requests().len();
+    let storage = open(&server, assertion.access(None)).await.unwrap();
+    assert_eq!(read(&storage, "/d/f2.txt").await.unwrap(), "content");
+    assert!(other.requests().is_empty());
+    assert_eq!(first.requests().len(), before + 1);
+}
+
+/// Two mounts at the same time, of storages that trust different authorization servers.
+#[tokio::test]
+async fn an_assertion_that_nobody_has_had_yet_goes_to_one_server_also_from_two_mounts() {
+    let assertion = Assertion::new();
+    let ((a, server_a), (b, server_b)) = (protected().await, protected().await);
+    let (opened_a, opened_b) = tokio::join!(
+        open(&a, assertion.access(None)),
+        open(&b, assertion.access(None))
+    );
+    assert!(opened_a.is_ok() != opened_b.is_ok(), "one of them");
+    let had = assertion.had();
+    assert_eq!(had.len(), 1);
+    let given = server_a.requests().len() + server_b.requests().len();
+    assert_eq!(given, 1, "{had:?}");
+}
+
+#[tokio::test]
+async fn where_an_assertion_has_gone_is_noted_for_it_alone() {
+    let (assertion, other) = (Assertion::new(), Assertion::new());
+    let (server, _provider) = protected().await;
+    assert!(open(&server, assertion.access(None)).await.is_ok());
+    let (elsewhere, _other_provider) = protected().await;
+    assert!(open(&elsewhere, other.access(None)).await.is_ok());
+    // Another file is another credential, even in the same note.
+    let file = other.directory.path().join("assertion.xml");
+    let saml = SamlAssertion::in_file(&file).unwrap();
+    let recipients = Recipients::of_assertions(assertion.noted(), &file).unwrap();
+    let access = Access::confined(saml, None, recipients);
+    assert!(open(&elsewhere, access).await.is_ok());
 }

@@ -6,12 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use lws_client::auth::{
-    Authenticator, BoxFuture, CredentialProvider, RequestParts, ResponseParts,
+    Authenticator, BoxFuture, CredentialContext, CredentialProvider, RequestParts, ResponseParts,
     TokenExchangeAuthenticator,
 };
 use lws_client::headers::{AuthChallenge, parse_www_authenticate};
@@ -19,7 +19,7 @@ use lws_client::{Error, Url};
 use reqwest::header::{AUTHORIZATION, HeaderValue, WWW_AUTHENTICATE};
 use tracing::{info, warn};
 
-use super::{MARGIN, expires_within, refused, same_issuer};
+use super::{MARGIN, Recipients, expires_within, refused, same_issuer};
 
 /// A token that is refused sooner than this after it was issued has not expired: the user is not
 /// permitted to do this. Another token would not change that.
@@ -34,6 +34,8 @@ const MOST_REPORTS: usize = 100;
 /// Signs in with a credential wherever the storage asks for that.
 pub struct Access {
     exchange: TokenExchangeAuthenticator,
+    /// Those that may have the credential, if it is one that they could use themselves.
+    recipients: Option<Arc<Recipients>>,
     known: Mutex<Known>,
 }
 
@@ -65,8 +67,39 @@ impl Access {
                 same_issuer(server.as_str(), only.as_str())
             });
         }
+        Self::with(exchange.build(), None)
+    }
+
+    /// Signs in with `credentials` that any authorization server which gets them could use itself, as ID
+    /// tokens and SAML assertions are. So they go to those `recipients` that have had them already, or to
+    /// the first that a storage names, if none has yet. Or `only` to this one, which then has had them,
+    /// too.
+    pub fn confined(
+        credentials: impl CredentialProvider + 'static,
+        only: Option<Url>,
+        recipients: Recipients,
+    ) -> Self {
+        let recipients = Arc::new(recipients);
+        let confined = Confined {
+            credentials,
+            recipients: recipients.clone(),
+            only: only.clone(),
+        };
+        let mut exchange = TokenExchangeAuthenticator::builder(confined);
+        let chosen = recipients.clone();
+        // Among those that a storage names, the one that has had them. The credentials see to it that
+        // no other gets them, also if somebody else gave them to another one meanwhile.
+        exchange = exchange.authorization_server_filter(move |server, _| match &only {
+            Some(only) => same_issuer(server.as_str(), only.as_str()),
+            None => chosen.may_have(server),
+        });
+        Self::with(exchange.build(), Some(recipients))
+    }
+
+    fn with(exchange: TokenExchangeAuthenticator, recipients: Option<Arc<Recipients>>) -> Self {
         Self {
-            exchange: exchange.build(),
+            exchange,
+            recipients,
             known: Mutex::new(Known {
                 tokens: HashMap::new(),
                 realms: LruCache::new(MOST_URLS),
@@ -125,6 +158,16 @@ impl Access {
             }
         }
         failure.map_or(Ok(false), Err)
+    }
+}
+
+impl Access {
+    /// What went wrong. If the credentials were not given to a server, that is why.
+    fn reason(&self, error: &Error) -> String {
+        let recipients = self.recipients.as_ref();
+        let passed_over = error.to_string().contains("rejected by policy");
+        let why = recipients.filter(|_| passed_over).and_then(|r| r.why_not());
+        why.unwrap_or_else(|| reason(error))
     }
 }
 
@@ -232,7 +275,7 @@ impl Authenticator for Access {
             }
             let followed = self.follow(challenges, request, response).await;
             followed.map_err(|e| {
-                let reason = reason(&e);
+                let reason = self.reason(&e);
                 if self.known().fail(origin.clone(), &reason) {
                     warn!("Cannot sign in to {origin}: {reason}");
                 }
@@ -252,6 +295,34 @@ impl Authenticator for Access {
                 self.known().keep(&request.url, header);
             }
             Ok(())
+        })
+    }
+}
+
+/// Credentials that only some authorization servers get.
+struct Confined<C> {
+    credentials: C,
+    recipients: Arc<Recipients>,
+    /// The one that the user has named.
+    only: Option<Url>,
+}
+
+impl<C: CredentialProvider> CredentialProvider for Confined<C> {
+    fn token_type(&self) -> &str {
+        self.credentials.token_type()
+    }
+
+    fn subject_token<'a>(
+        &'a self,
+        context: &'a CredentialContext,
+    ) -> BoxFuture<'a, lws_client::Result<String>> {
+        Box::pin(async move {
+            let server = &context.issuer;
+            let only = self.only.as_ref();
+            let approved = only.is_some_and(|only| same_issuer(server, only.as_str()));
+            let given = self.recipients.give(server, approved).await;
+            given.map_err(refused)?;
+            self.credentials.subject_token(context).await
         })
     }
 }

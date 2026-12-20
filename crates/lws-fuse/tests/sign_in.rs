@@ -108,7 +108,13 @@ async fn the_user_logs_in_with_their_browser() {
         saved.contains(&refresh_token) && saved.contains(CLIENT),
         "{saved}"
     );
+    let noted = std::fs::read_to_string(mounted.home(".lws/authorization-servers.json")).unwrap();
+    assert!(noted.contains(&issuer), "{noted}");
     let log = mounted.stop();
+    assert!(
+        log.contains("and to no other authorization server"),
+        "{log}"
+    );
     let id_token = provider.requests()[1]["subject_token"].clone();
     for secret in [refresh_token, id_token, server.tokens()[0].clone()] {
         assert!(!log.contains(&secret), "a secret in the log: {log}");

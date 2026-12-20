@@ -9,7 +9,8 @@ use clap::{Args, ValueEnum};
 use lws_client::Url;
 use lws_client::auth::{Authenticator, CredentialProvider};
 use lws_fuse_core::auth::{
-    Access, Browser, Client, FixedToken, Logins, OpenId, SamlAssertion, SelfIssued, signing_key,
+    Access, Browser, Client, FixedToken, Logins, OpenId, Recipients, SamlAssertion, SelfIssued,
+    signing_key,
 };
 use tracing::info;
 
@@ -121,6 +122,7 @@ impl SignIn {
             let file = file.unwrap_or_else(|| environment.directory.join(name));
             signing_key(&file)
         };
+        let recipients = environment.directory.join("authorization-servers.json");
         Ok(Some(match self.auth {
             None | Some(Method::Token) => {
                 let token = secret::read(
@@ -138,7 +140,19 @@ impl SignIn {
                     }
                 }
             }
-            Some(Method::Openid) => self.access(self.open_id(environment).await?),
+            Some(Method::Openid) => {
+                let file = self.client_secret_file.as_deref();
+                let client = Client {
+                    issuer: self.issuer.clone().unwrap_or_default(),
+                    id: self.client_id.clone().unwrap_or_default(),
+                    secret: secret::read("client secret", file, environment.client_secret)?,
+                    scope: self.scope.clone(),
+                };
+                // Before the user logs in, who would do that in vain if this cannot be read.
+                let recipients = Recipients::of_login(recipients, &client)?;
+                let login = self.open_id(client, environment.refresh_token, &environment.directory);
+                self.confined(login.await?, recipients)
+            }
             Some(Method::DidKey) => {
                 let identity = SelfIssued::did_key(key("did-key.jwk")?);
                 info!("You are {}", identity.identity());
@@ -153,7 +167,8 @@ impl SignIn {
             }
             Some(Method::Saml) => {
                 let file = self.saml_assertion.as_deref().unwrap_or(Path::new(""));
-                self.access(SamlAssertion::in_file(file)?)
+                let assertions = SamlAssertion::in_file(file)?;
+                self.confined(assertions, Recipients::of_assertions(recipients, file)?)
             }
         }))
     }
@@ -162,20 +177,29 @@ impl SignIn {
         Arc::new(Access::new(credentials, self.auth_server.clone()))
     }
 
-    async fn open_id(&self, environment: Environment) -> Result<OpenId> {
-        let file = self.client_secret_file.as_deref();
-        let client = Client {
-            issuer: self.issuer.clone().unwrap_or_default(),
-            id: self.client_id.clone().unwrap_or_default(),
-            secret: secret::read("client secret", file, environment.client_secret)?,
-            scope: self.scope.clone(),
-        };
+    /// For credentials that any authorization server which gets them could use itself.
+    fn confined(
+        &self,
+        credentials: impl CredentialProvider + 'static,
+        recipients: Recipients,
+    ) -> Arc<dyn Authenticator> {
+        let only = self.auth_server.clone();
+        Arc::new(Access::confined(credentials, only, recipients))
+    }
+
+    /// Logs in with `client`, or goes on with a refresh token from the environment or an earlier login.
+    async fn open_id(
+        &self,
+        client: Client,
+        refresh_token: Option<String>,
+        directory: &Path,
+    ) -> Result<OpenId> {
         let file = self.refresh_token_file.as_deref();
-        let refresh_token = secret::read("refresh token", file, environment.refresh_token)?;
+        let refresh_token = secret::read("refresh token", file, refresh_token)?;
         if let Some(token) = refresh_token {
             return Ok(OpenId::with_refresh_token(client, token).await?);
         }
-        let logins = Logins::in_file(environment.directory.join("logins.json"));
+        let logins = Logins::in_file(directory.join("logins.json"));
         let open = |url: &Url| show(url, !self.no_browser);
         let browser = Browser {
             open: &open,
@@ -310,6 +334,39 @@ mod tests {
         ] {
             let error = with(arguments, None).await.unwrap_err();
             assert!(error.contains(missing), "{arguments:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_note_of_authorization_servers_is_an_error_before_logging_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let noted = directory.path().join("authorization-servers.json");
+        std::fs::write(&noted, "{").unwrap();
+        let assertion = directory.path().join("assertion.xml");
+        std::fs::write(&assertion, "<assertion/>").unwrap();
+        let assertion = assertion.to_str().unwrap();
+        // The provider is not even asked: there is none.
+        let openid = [
+            "--auth",
+            "openid",
+            "--issuer",
+            "https://op.invalid",
+            "--client-id",
+            "c",
+        ];
+        let saml = ["--auth", "saml", "--saml-assertion", assertion];
+        for arguments in [&openid[..], &saml] {
+            let cli = Cli::try_parse_from([&["lws-fuse"], arguments].concat()).unwrap();
+            let environment = Environment {
+                token: None,
+                client_secret: None,
+                refresh_token: None,
+                directory: directory.path().to_owned(),
+            };
+            let url = Url::parse("https://storage.example/").unwrap();
+            let made = cli.sign_in.authenticator(&url, environment).await;
+            let error = made.err().unwrap().to_string();
+            assert!(error.contains("is damaged"), "{arguments:?}: {error}");
         }
     }
 

@@ -18,6 +18,16 @@ credential is exchanged for an access token, and that is all that the storage ge
 has lws-fuse sign in there only, wherever the storage sends it. Authorization servers and providers have to
 be `https` addresses, or be on this computer.
 
+### Which authorization servers get an ID token or assertion
+
+An ID token or a SAML assertion is not made for one authorization server. Any that gets one could sign in
+with it as you, wherever it is taken, and a storage can name any authorization server. So lws-fuse gives
+them to the first authorization server that a storage names, and to no other unless you name it with
+`--auth-server`. Once it has had them, it gets them from all mounts. Which servers have had which ID tokens
+and assertions is noted in `.lws/authorization-servers.json` in your home directory: the ID tokens of a
+provider for a client id, and the assertions that are put into one file. To take a server back, delete it
+there. A key of your own is not affected, as what is signed with it is only good for one server.
+
 ## With an OpenID account
 
 ```
@@ -81,6 +91,8 @@ before that.
 - Keys, logins and what could not be uploaded are in files that only you can read, besides the system and its
   administrators.
 - An access token is only sent to the storage that it is for.
+- An ID token or SAML assertion only goes to the authorization servers that have had it already, or that you
+  name (see above).
 - None of them is ever logged.
 
 If you cannot be signed in, the storage is not mounted, and lws-fuse says why. If that happens later, programs

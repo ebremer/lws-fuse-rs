@@ -9,12 +9,17 @@
 mod access;
 mod fixed;
 mod openid;
+mod recipients;
 mod saml;
 mod self_issued;
 
+use std::fs::File;
+use std::io;
 use std::net::IpAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fs4::{FileExt, TryLockError};
 use lws_client::Url;
 use lws_client::crypto::jwt;
 use serde_json::Value;
@@ -22,11 +27,14 @@ use serde_json::Value;
 pub use access::Access;
 pub use fixed::FixedToken;
 pub use openid::{Browser, Client, Logins, OpenId};
+pub use recipients::Recipients;
 pub use saml::SamlAssertion;
 pub use self_issued::{SelfIssued, signing_key};
 
 /// A token that expires within this time is replaced, since it could be refused already when it arrives.
 const MARGIN: Duration = Duration::from_secs(30);
+/// How long another program may take that uses one of our files.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A failure to sign in, as `lws-client` has it.
 fn refused(message: impl Into<String>) -> lws_client::Error {
@@ -48,6 +56,33 @@ fn is_loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     let address = host.trim_matches(['[', ']']).parse::<IpAddr>();
     host.eq_ignore_ascii_case("localhost") || address.is_ok_and(|a| a.is_loopback())
+}
+
+/// Waits until no other program uses `file`, which it shares with them, and keeps them from it as long as
+/// what this returns lives.
+async fn lock_beside(file: &Path) -> io::Result<File> {
+    // Not the file itself, which is replaced whenever something is saved.
+    let mut name = file.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    if let Some(directory) = name.parent() {
+        private_files::create_dir_all(directory)?;
+    }
+    let lock = match private_files::create_new(&name) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            File::options().write(true).open(&name)?
+        }
+        created => created?,
+    };
+    let started = Instant::now();
+    loop {
+        match FileExt::try_lock(&lock) {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if started.elapsed() < PATIENCE => {}
+            Err(e) => return Err(e.into()),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The issuers of tokens are compared as they are written, but for a `/` at the end, which users

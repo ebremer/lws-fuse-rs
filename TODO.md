@@ -653,7 +653,20 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *A directory that was read just when such a rename ended could show the old name once more, next to the new one. It is
     read again now if the renames have changed meanwhile. Found on 2026-12-20, as a test failed now and then: 22 of 400
     times under load before that, and never in 400 times after it.*
-- [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
+- [x] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used. *An ID
+  token or a SAML assertion now goes to the first authorization server that a storage names, and to others only if the
+  user names them with `--auth-server` (`auth/recipients.rs`). Which have had them is noted in
+  `.lws/authorization-servers.json`, for all mounts.*
+  - *By credential, not by storage: the ID tokens of a provider for a client id, and the assertions in one file. Any
+    storage can name any authorization server, so pinning one for each storage would not keep a new storage from
+    getting them for another.*
+  - *A server that has had them gets them again, so `--auth-server` adds one for good. Of several that a storage
+    names, it is the one that has had them.*
+  - *Two mounts that sign in for the first time at once wait for each other, so that only one server gets them.*
+  - *A damaged file is not taken for an empty one, as any server could then get them. It is an error before the
+    user logs in.*
+  - *What a key signs names the authorization server that it is for, so that is not affected.*
+  - *The tests guard this: of 12 deliberate breakages, 11 were caught at first, and the other after a test was added.*
 
 *The tests guard what was done here on 2026-12-19 (recovery, listings and renames): of 118 deliberate breakages, 84 were
 caught at first, and all but three after tests had been added. Those three remove safeguards against things that happen
