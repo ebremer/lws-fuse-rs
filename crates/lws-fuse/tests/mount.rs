@@ -86,6 +86,36 @@ async fn a_private_storage_is_read_with_a_token() {
     assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
 }
 
+/// A server that wants a token and gives files other names has saving a file take the most steps. They have to fit on
+/// the stacks of the threads that answer the system.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_is_saved_where_the_server_wants_a_token_and_gives_other_names() {
+    let server = MockServer::start().await;
+    server.set(|s| {
+        s.required_token = Some("a-token".into());
+        s.rename_on_create = true;
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let token = directory.path().join("token");
+    std::fs::write(&token, "a-token\n").unwrap();
+    let options = ["--token-file".as_ref(), token.as_os_str()];
+    let mut mounted = Mounted::new(&server.root(), &options);
+    for name in ["a b.txt", "c.txt"] {
+        std::fs::write(mounted.path(name), name).unwrap();
+    }
+    std::fs::create_dir(mounted.path("d e")).unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(&mounted.at)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a b.txt", "c.txt", "d e"]);
+    let log = mounted.stop();
+    let text = server.text("/alice/a%20b.txt-srv");
+    assert_eq!(text.as_deref(), Some("a b.txt"), "{log}");
+    assert!(server.exists("/alice/lws-fuse-names.json-srv"), "{log}");
+}
+
 /// Programs that hash files read them in pieces of 4 KiB.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_file_is_read_with_few_requests() {

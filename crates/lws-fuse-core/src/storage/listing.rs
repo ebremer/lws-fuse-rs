@@ -34,7 +34,8 @@ pub(super) const ACCEPT: &str = r#"application/ld+json; profile="https://www.w3.
 /// A member of a container, with what the listing says about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Member {
-    /// Its name in the directory, which is the last segment of its URL.
+    /// Its name in the directory: the last segment of its URL, or the one that it was to have, if the server has
+    /// not taken that.
     pub name: String,
     /// Its URL.
     pub url: Url,

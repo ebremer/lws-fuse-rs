@@ -926,6 +926,12 @@ impl Vfs {
             }
         });
         uploads.await;
+        if let Err(e) = self.storage.save_names().await {
+            warn!(
+                "Some files have other names on the server than here, and they cannot be noted there: {e}. \
+                 After the next mount they are called as the server says"
+            );
+        }
     }
 
     fn open_files(&self) -> Vec<Arc<OpenFile>> {

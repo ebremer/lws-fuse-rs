@@ -47,7 +47,8 @@ The first opens your browser to log in. The second uses a key of your own, which
 - **Nothing is lost quietly.** If a file cannot be uploaded, or somebody else has changed it meanwhile, your version
   is saved in `.lws/recovery` in your home directory, and the log says so. What could not be uploaded before the end,
   even if lws-fuse was killed, is uploaded the next time.
-- **The server has the last word on names.** Some keep the one you give. Others can call a new file something else.
+- **Files keep the names you give them,** also on servers that call them something else. lws-fuse notes those names
+  in a file of their folder, `lws-fuse-names.json`, which other programs that use the storage see.
 - **A new name means a copy.** LWS cannot rename, so the file is copied and the original deleted. To another folder
   under the same name, the server can move it at once, if it offers that.
 - **What has access rules of its own keeps its name,** as a copy would not have them, unless you

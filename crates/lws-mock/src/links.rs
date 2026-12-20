@@ -263,6 +263,19 @@ fn apply(operation: &Value, document: &mut Value) -> Result<(), u16> {
         Some("test") if document.pointer(path) == Some(&value) => {}
         Some("test") => return Err(409),
         Some("replace") => *document.pointer_mut(path).ok_or(409u16)? = value,
+        Some("remove") => {
+            let (parent, name) = path.rsplit_once('/').ok_or(400u16)?;
+            let name = name.replace("~1", "/").replace("~0", "~");
+            let removed = match document.pointer_mut(parent).ok_or(409u16)? {
+                Value::Object(members) => members.remove(&name),
+                Value::Array(list) => {
+                    let i: usize = name.parse().map_err(|_| 409u16)?;
+                    (i < list.len()).then(|| list.remove(i))
+                }
+                _ => None,
+            };
+            removed.ok_or(409u16)?;
+        }
         Some("add") => {
             let (parent, name) = path.rsplit_once('/').ok_or(400u16)?;
             let name = name.replace("~1", "/").replace("~0", "~");

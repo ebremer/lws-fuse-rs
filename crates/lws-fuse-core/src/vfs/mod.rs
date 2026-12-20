@@ -16,7 +16,7 @@ mod restoring;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -85,7 +85,8 @@ pub struct Options {
     /// broken, and is not uploaded by itself.
     pub started: Option<SystemTime>,
     /// How long to wait for something to be written to a file that has been cleared or created, before
-    /// it is uploaded empty; and for more changes to a file that nobody has open, as Windows makes them.
+    /// it is uploaded empty; for more changes to a file that nobody has open, as Windows makes them; and before
+    /// the names that the server did not take are noted on it. Many programs only need a file for a moment.
     pub empty_delay: Duration,
     /// Of a file from this size on, only what is read is downloaded before it is changed, if the server takes changes
     /// without the rest.
@@ -140,6 +141,8 @@ pub struct Vfs {
     backups: Backups,
     /// The directory for the local copies.
     spool: Arc<Spool>,
+    /// The names that the server did not take are about to be noted on it.
+    saving_names: AtomicBool,
     /// Itself, for what it does later.
     me: Weak<Self>,
 }
@@ -152,7 +155,7 @@ impl Vfs {
             let place = options.spool.display();
             Error::local(format!("cannot create a directory in {place}"), &e)
         })?;
-        Ok(Arc::new_cyclic(|me| Self {
+        let vfs = Arc::new_cyclic(|me| Self {
             storage,
             options,
             mounted: SystemTime::now(),
@@ -164,8 +167,48 @@ impl Vfs {
             refused: Mutex::default(),
             backups: Backups::default(),
             spool,
+            saving_names: AtomicBool::new(false),
             me: me.clone(),
-        }))
+        });
+        let me = Arc::downgrade(&vfs);
+        vfs.storage.when_names_change(move || {
+            if let Some(vfs) = me.upgrade() {
+                vfs.save_names_later();
+            }
+        });
+        Ok(vfs)
+    }
+
+    /// Has the names that the server did not take noted on it in a moment, and again later if that fails.
+    fn save_names_later(&self) {
+        if self.saving_names.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (vfs, mut delay) = (self.me.clone(), self.options.empty_delay);
+        tokio::spawn(async move {
+            let mut failures = 0;
+            loop {
+                tokio::time::sleep(delay).await;
+                let Some(vfs) = vfs.upgrade() else {
+                    return;
+                };
+                // What is changed from now on is saved as well.
+                vfs.saving_names.store(false, Ordering::Relaxed);
+                let Err(e) = vfs.storage.save_names().await else {
+                    return;
+                };
+                failures += 1;
+                let doubled = 2u32.saturating_pow(failures - 1);
+                delay = vfs.options.retry_delay.saturating_mul(doubled);
+                delay = delay.min(Duration::from_secs(15 * 60));
+                tracing::info!(
+                    "Some names cannot be noted on the server yet, trying again in {delay:?}: {e}"
+                );
+                if vfs.saving_names.swap(true, Ordering::Relaxed) || *vfs.ending.borrow() {
+                    return; // which is seen to elsewhere
+                }
+            }
+        });
     }
 
     /// The storage that is mounted.

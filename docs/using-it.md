@@ -21,7 +21,7 @@ otherwise act in your name.
 | list a directory | list the container, page by page |
 | open and read a file | send the parts that are read, and more and more ahead while you go on |
 | save a file | replace it as a whole, when the program closes it, or only what has changed, if the server can do that |
-| create a file or a directory | create it under this name; if the server does not do that, in the container, and please use this name |
+| create a file or a directory | create it under this name; if the server does not do that, in the container, and please use this name. If it chooses another, that is noted, too |
 | delete it | delete it; a directory only if it is empty |
 | move it to another directory | change where it is, if the server offers that; otherwise as for a new name |
 | give it a new name | store a copy under that name, and delete the original |
@@ -79,14 +79,23 @@ This needs a server that sends strong `ETag`s, which LWS wants of them. Without 
 
 ## Names
 
-- **Some servers keep the name you give, others choose one.** LWS only says how to suggest a name (`POST`), but a
-  server may also create a file just where it is asked to (`PUT`). lws-fuse tries that first. `lws-server` does it, for
-  one.
-- **If the server chooses,** a new file may get another name. It is shown under that one, and lws-fuse says so. Many
-  servers replace spaces and all but the simplest characters: `My notes.txt` can become `My-notes.txt`.
-- That confuses programs that look for a file under the name they gave it. Some make one with a special name first
-  and rename it then. So if a server does not allow names like `notes.txt~`, vim leaves its backup copies behind,
-  and if it allows none that begin with a dot, `git` and `rsync` do not work there.
+- **Some servers keep the name you give, others choose one.** LWS only says how to create a file in a folder (`POST`),
+  and then the server chooses the name. But a server may also create a file just where it is asked to (`PUT`). lws-fuse
+  tries that first. `lws-server` does it, for one.
+- **If the server chooses another name,** you see the one that you gave all the same, and so do your programs. Many
+  servers replace spaces and all but the simplest characters, or the dot at the beginning: `My notes.txt` can become
+  `My-notes.txt` there, and `.git` `r-git`.
+- So that it is the same after the next mount, and on other computers, lws-fuse notes these names on the server, in a
+  file of that folder: `lws-fuse-names.json`. It does not show that file, but other programs that use the storage do,
+  with the names of the server. Where the server has kept all names, there is no such file.
+- That is done two seconds later, so that the names of files that programs only need for a moment are never noted. If
+  lws-fuse is killed before, the server's name is shown after the next mount.
+- The file only counts if the links of the folder lead to it, which only those may change who may change the folder.
+  Otherwise anyone who may add files to it could make the files of others look like something else. If you may not,
+  the names hold as long as the storage is mounted, and lws-fuse says so.
+- If two computers create a file of the same name at the same time, the server gives them two. The first to note its
+  name has it, and lws-fuse says what the other is called.
+- Anyone who may read the folder can read the names in that file, also of files that they may not see.
 - **Names that end in `.acl`, `.acr`, `.meta` or `.desc`** are only ever suggested. Servers keep access rules and
   other things about a file under such names, and a file there could change who has access.
 - **Upper and lower case are different,** on Windows too.

@@ -11,6 +11,7 @@ mod discovery;
 mod links;
 mod listing;
 mod moving;
+mod names;
 mod navigation;
 mod patching;
 mod read;
@@ -133,6 +134,8 @@ pub struct Storage {
     root: Url,
     options: Options,
     tree: navigation::Tree,
+    /// The names that the server did not take.
+    names: names::Names,
     /// What the storage can do, once that was needed and the server has said.
     abilities: OnceCell<discovery::Abilities>,
     /// The server has refused a patch, as it would any other.
@@ -205,6 +208,7 @@ impl Storage {
             root,
             options,
             tree: navigation::Tree::default(),
+            names: names::Names::default(),
             abilities: OnceCell::new(),
             refuses_patches: AtomicBool::new(false),
             patched_types: Mutex::default(),

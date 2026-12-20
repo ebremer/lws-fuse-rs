@@ -84,7 +84,7 @@ async fn a_saved_file_has_the_date_that_the_server_gives_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_goes_by_the_name_the_server_chose() {
+async fn a_file_keeps_its_name_where_the_server_gives_it_another() {
     let server = MockServer::start().await;
     server.set(|s| s.rename_on_create = true);
     let mounted = Mounted::new(&server.root(), &[]);
@@ -94,8 +94,8 @@ async fn a_file_goes_by_the_name_the_server_chose() {
     file.write_all(b", two").unwrap();
     assert_eq!(file.metadata().unwrap().len(), 8);
     close(file).unwrap();
-    assert_eq!(shell(&mounted, "ls; cat x.txt-srv"), "x.txt-srv\none, two");
-    assert_eq!(server.created().len(), 1);
+    assert_eq!(shell(&mounted, "ls; cat x.txt"), "x.txt\none, two");
+    assert_eq!(server.created()[0], "/alice/x.txt-srv");
 }
 
 /// Programs that check for it, such as editors, can tell the user.

@@ -222,9 +222,12 @@ async fn a_server_that_gives_what_is_moved_a_new_url_is_followed() {
     let storage = storage_of(&server);
     let moved = storage.relocate(&path("/y.txt"), false, &path("/a")).await;
     let moved = moved.unwrap().unwrap();
-    assert_ne!(moved, path("/a/y.txt"));
-    assert_eq!(names(&storage, "/a").await, ["b", moved.split().unwrap().1]);
+    assert_eq!(moved, path("/a/y.txt"), "as it is not there");
+    assert_eq!(names(&storage, "/a").await, ["b", "y.txt"]);
     assert_eq!(read(&storage, moved.as_str()).await, "y");
+    assert!(!server.exists("/alice/y.txt"));
+    let theirs = server.text("/alice/a/y.txt");
+    assert_eq!(theirs.as_deref(), Some("another"), "which has the URL");
 }
 
 /// There can be links about something else in a linkset, which others add and delete. So the links of the

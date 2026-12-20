@@ -20,7 +20,6 @@ use super::creating::Put;
 use super::moving::status;
 use super::request::Twice;
 use super::{Member, Storage};
-use crate::path::name_of;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// How much of a file to send at once.
@@ -55,7 +54,8 @@ impl Expected {
 /// Where the server put an upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored {
-    /// Its path. For a new file this can be another than asked for: the server chooses the name.
+    /// Its path. For a new file this can be another than asked for, if somebody else has just created something
+    /// there.
     pub path: StoragePath,
     /// The `ETag` of the new version, if the server says.
     pub etag: Option<String>,
@@ -228,8 +228,8 @@ impl Storage {
         }
     }
 
-    /// Creates the directory `path`, whose path is returned. This can be another than asked for: the
-    /// server chooses the name.
+    /// Creates the directory `path`, whose path is returned. This can be another than asked for, if somebody else
+    /// has just created something there.
     ///
     /// # Errors
     /// [`ErrorKind::Exists`] if there is something at `path`.
@@ -241,8 +241,8 @@ impl Storage {
     }
 
     /// Creates a resource, which has the name that was asked for if the server creates with `PUT`. If it
-    /// does not, the server has the last word. It chooses another name if there is something with this
-    /// one, so this is only for names that are certainly not taken.
+    /// does not, the server has the last word, and it is only [shown](super::names) under that name. This is for
+    /// names that are not taken, as far as that is known.
     pub(crate) async fn create(&self, path: &StoragePath, new: New<'_>) -> Result<Stored> {
         let Some((parent, name)) = path.split() else {
             return Err(exists(path));
@@ -334,23 +334,19 @@ impl Storage {
         Ok(self.settled(path, new, created).await)
     }
 
-    /// Notes where that is now which was to be created at `path`. Its URL says what it is called.
+    /// Notes where that is now which was to be created at `path`.
     async fn settled(&self, path: &StoragePath, new: New<'_>, created: Created) -> Stored {
         let Created {
             url,
             etag,
             modified,
         } = created;
-        let chosen = name_of(&url).and_then(|name| path.split()?.0.child(&name).ok());
-        let chosen = chosen.unwrap_or_else(|| path.clone());
-        if chosen != *path {
-            warn!("The server chose another name for {path}: {chosen}");
-        }
+        let place = self.place_of_new(path, &url, new.is_directory()).await;
         let media_type = match new {
             New::Directory => None,
             New::File { media_type, .. } => Some(media_type.to_owned()),
         };
-        let name = chosen.split().map(|(_, name)| name.to_owned());
+        let name = place.split().map(|(_, name)| name.to_owned());
         let member = Member {
             name: name.unwrap_or_default(),
             url: url.clone(),
@@ -361,9 +357,9 @@ impl Storage {
             modified,
             media_type,
         };
-        self.tree.put(&chosen, member);
+        self.tree.put(&place, member);
         Stored {
-            path: chosen,
+            path: place,
             etag: if new.is_directory() {
                 None
             } else {
@@ -425,7 +421,12 @@ impl Storage {
             }
             self.within("DELETE", &url, request.send())
         };
-        match self.with_retries(delete).await {
+        let mut deleted = self.with_retries(delete).await;
+        let is_not_empty = matches!(&deleted, Err(e) if e.kind() == ErrorKind::Conflict);
+        if directory && is_not_empty && self.delete_names(path).await {
+            deleted = self.with_retries(delete).await;
+        }
+        match deleted {
             // That it is gone was the point, whoever did it. (LWS also lets a server say it this way.)
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             // So can this mean, if the answer to the first attempt was lost: what is gone has no version.
@@ -444,6 +445,12 @@ impl Storage {
             result => result?,
         }
         self.tree.remove(path);
+        if let Some((parent, name)) = path.split() {
+            self.names.remove(&parent, name, &url);
+        }
+        if directory {
+            self.names.forget(path);
+        }
         Ok(())
     }
 

@@ -265,6 +265,9 @@ impl Vfs {
             rename.is_from(&from);
         }
         if !replace {
+            if self.take_servers_name(&from, to).await? {
+                return Ok(to.clone());
+            }
             if let Some(now) = self.relocate(&from, false, to).await? {
                 self.may_be_backup(&now, &from);
                 return Ok(now);
@@ -418,6 +421,9 @@ impl Vfs {
             }
         }
         if !replace {
+            if self.take_servers_name(from, to).await? {
+                return Ok(to.clone());
+            }
             if let Some(now) = self.relocate(from, true, to).await? {
                 return Ok(now);
             }
@@ -931,6 +937,21 @@ impl Vfs {
                 return;
             }
         }
+    }
+
+    /// Shows what is at `from` under the name that the server has given it, if that is the one at `to`. Returns
+    /// whether it was so. Those who have something of it open go on there.
+    async fn take_servers_name(&self, from: &StoragePath, to: &StoragePath) -> Result<bool> {
+        if !self.storage.take_servers_name(from, to).await? {
+            return Ok(false);
+        }
+        let mut files = self.files();
+        for path in files.paths_at(from) {
+            if let Some(place) = path.moved(from, to) {
+                files.follow(&path, &place, |_| {});
+            }
+        }
+        Ok(true)
     }
 
     /// Has the server move what is at `from` to `to`, if that is only another directory, and the server

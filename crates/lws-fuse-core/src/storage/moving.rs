@@ -12,7 +12,6 @@ use tracing::{debug, info, warn};
 use super::request::Twice;
 use super::write::Expected;
 use super::{Member, Storage};
-use crate::path::name_of;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 pub(super) const LINKSET: &str = "application/linkset+json";
@@ -68,6 +67,7 @@ impl Storage {
             return Err(Error::new(ErrorKind::Forbidden, message));
         };
         let wanted = to.child(name)?;
+        let was = self.url_of(path).await?;
         let relocated = self.change_parent(path, to).await;
         let now = match relocated {
             Ok(Some(now)) if self.is_ours(&now) => now,
@@ -82,11 +82,16 @@ impl Storage {
                 return Ok(Some(wanted));
             }
         };
-        let name = name_of(&now).unwrap_or_else(|| name.to_owned());
-        let chosen = to.child(&name).unwrap_or(wanted);
+        let chosen = self.place_of_new(&wanted, &now, directory).await;
         self.tree.remove(path);
+        if let (Some(was), Some((parent, _))) = (was, path.split()) {
+            self.names.remove(&parent, name, &was);
+            if directory {
+                self.names.moved(path, &chosen, &was, &now);
+            }
+        }
         let member = Member {
-            name,
+            name: chosen.split().map_or(name, |(_, name)| name).to_owned(),
             url: now,
             directory,
             // The server is asked for these when somebody wants to know.

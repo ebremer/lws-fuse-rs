@@ -65,6 +65,9 @@ fn main() -> ExitCode {
 fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // The work for a call takes many steps, each with what it keeps: in a build for debugging, more than the 2 MiB
+        // that the threads would have.
+        .thread_stack_size(8 << 20)
         .build()?;
     // From here on, so that a Ctrl-C while mounting is not lost.
     let mut stopped = Box::pin(runtime.block_on(async { stop_signals() })?);

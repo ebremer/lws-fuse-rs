@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 
 use super::Storage;
 use super::moving::{LINKSET, is_answer_lost, status};
+use super::names;
 use super::request::Twice;
 use super::write::Expected;
 use crate::{Error, ErrorKind, Result, StoragePath};
@@ -40,7 +41,7 @@ pub struct Linked {
 
 /// Where the links of a resource are, and what is needed to tell whose they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Place {
+pub(super) struct Place {
     resource: Url,
     container: bool,
     linkset: Url,
@@ -51,12 +52,8 @@ struct Place {
 impl Linked {
     /// What the headers of a resource say about its links. `None` if it has none from clients.
     pub(super) fn from_headers(found: &ResourceMetadata) -> Option<Self> {
-        let place = Place::from_headers(found)?;
-        // The draft that has descriptions, of 14 December 2026, has all links in the headers, too. Other
-        // servers have to be asked.
-        let shows_all = place.description.is_some();
-        let linked = Self::at(place, found);
-        (!linked.shown.is_empty() || !shows_all).then_some(linked)
+        let linked = Self::at(Place::from_headers(found)?, found);
+        (!linked.shown.is_empty() || !linked.place.is_in_headers()).then_some(linked)
     }
 
     /// The same if the server does not know of descriptions, so that the link to one is from a client.
@@ -79,7 +76,7 @@ impl Linked {
 }
 
 impl Place {
-    fn from_headers(found: &ResourceMetadata) -> Option<Self> {
+    pub fn from_headers(found: &ResourceMetadata) -> Option<Self> {
         Some(Self {
             resource: found.subject(),
             container: found.is_container(),
@@ -88,7 +85,14 @@ impl Place {
         })
     }
 
-    /// Whether a link of the resource is one that clients have nothing to do with.
+    /// Whether all links are in the headers of the resource, too. So it is since the draft that has descriptions, of
+    /// 14 December 2026. Other servers have to be asked.
+    pub fn is_in_headers(&self) -> bool {
+        self.description.is_some()
+    }
+
+    /// Whether a link of the resource is one that clients have nothing to do with, or that only this one has made
+    /// for itself.
     fn is_from_server(&self, relation: &str, target: &str) -> bool {
         let is = |other: &str| relation.eq_ignore_ascii_case(other);
         let in_namespace = |name: &str| NAMESPACES.iter().any(|n| name.starts_with(n));
@@ -101,7 +105,9 @@ impl Place {
             return target.is_some() && target == self.description;
         }
         let pages = [rel::FIRST, rel::PREV, rel::NEXT, rel::LAST];
-        [rel::LINKSET, rel::UP, "acl"].into_iter().any(is)
+        [rel::LINKSET, rel::UP, "acl", names::RELATION]
+            .into_iter()
+            .any(is)
             || (self.container && pages.into_iter().any(is))
             || in_namespace(relation)
     }
@@ -187,7 +193,7 @@ fn contexts(links: &[UserLink]) -> Vec<Value> {
 }
 
 /// A linkset as the server has it.
-struct Linkset {
+pub(super) struct Linkset {
     place: Place,
     etag: Option<String>,
     contexts: Vec<Map<String, Value>>,
@@ -251,6 +257,38 @@ impl Linkset {
         };
         let is_type = is_same_relation(&link.relation, rel::TYPE);
         !is_type && self.user_links().into_iter().any(is_like)
+    }
+
+    /// Where the links of the resource with this relation lead.
+    pub fn targets(&self, relation: &str) -> Vec<Url> {
+        let own = self.own().into_iter().flat_map(|(_, links)| links);
+        let targets = own.filter(|(r, _)| is_same_relation(r, relation));
+        let targets = targets.flat_map(|(_, targets)| targets.as_array().into_iter().flatten());
+        let href = |target: &Value| self.place.linkset.join(target["href"].as_str()?).ok();
+        targets.filter_map(href).collect()
+    }
+
+    /// The patch after which the resource has only these `targets` with this relation, or none. `None` if there is
+    /// nothing to do, or nothing that the links are in.
+    pub fn with_own(&self, relation: &str, targets: Option<Value>) -> Option<JsonPatch> {
+        let (i, links) = self.own()?;
+        let place = JsonPointer::root().push("linkset").push(i);
+        let mut patch = JsonPatch::new();
+        if let Some(anchor) = links.get("anchor") {
+            patch = patch.test(place.clone().push("anchor"), anchor.clone());
+        }
+        let known = links.keys().find(|r| is_same_relation(r, relation));
+        let place = place.push(known.map_or(relation, String::as_str));
+        match targets {
+            Some(targets) => Some(patch.add(place, targets)), // which replaces what is there
+            None => known.map(|_| patch.remove(place)),
+        }
+    }
+
+    /// The links of the resource itself, and where they are in the linkset.
+    fn own(&self) -> Option<(usize, &Map<String, Value>)> {
+        let mut contexts = self.contexts.iter().enumerate();
+        contexts.find(|(_, context)| self.about(context).as_ref() == Some(&self.place.resource))
     }
 
     /// The patch that adds these `links`.
@@ -362,7 +400,7 @@ impl Storage {
             if missing.is_empty() {
                 return Ok(());
             }
-            let patched = self.patch_links(&linkset, missing).await;
+            let patched = self.patch_links(&linkset, &linkset.patch(missing)).await;
             match patched {
                 Ok(()) => {
                     *missing = self.linkset(place).await?.missing(missing);
@@ -378,11 +416,11 @@ impl Storage {
         Ok(())
     }
 
-    async fn patch_links(&self, linkset: &Linkset, missing: &[UserLink]) -> Result<()> {
-        let (url, patch) = (&linkset.place.linkset, linkset.patch(missing));
+    pub(super) async fn patch_links(&self, linkset: &Linkset, patch: &JsonPatch) -> Result<()> {
+        let url = &linkset.place.linkset;
         let expected = Expected::version(linkset.etag.as_deref());
         let send = || {
-            let mut request = self.client.patch_linkset(url, &patch);
+            let mut request = self.client.patch_linkset(url, patch);
             if let Expected::Version(etag) = &expected {
                 request = request.if_match(etag);
             }
@@ -393,7 +431,7 @@ impl Storage {
         Ok(())
     }
 
-    async fn linkset(&self, place: &Place) -> Result<Linkset> {
+    pub(super) async fn linkset(&self, place: &Place) -> Result<Linkset> {
         let invalid = |why: &str| {
             let message = format!(
                 "{}, the linkset of {}, {why}",

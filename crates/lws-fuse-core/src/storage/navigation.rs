@@ -11,8 +11,9 @@ use lru::LruCache;
 use lws_client::Url;
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::names::Document;
 use super::{Beside, Member, Storage, listing};
-use crate::path::conventional_url;
+use crate::path::{conventional_url, name_of};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// How many paths to remember the URLs of.
@@ -26,10 +27,12 @@ const MAX_PAGES: usize = 10_000;
 #[derive(Debug, Default, Clone)]
 pub struct Listing {
     members: BTreeMap<String, Member>,
-    /// There are others that have the same name as one of these, and so cannot be shown.
+    /// There are others that have the same name as one of these, and so cannot be shown, or not under that.
     hides_some: bool,
     /// What belongs to the directory itself.
     beside: Beside,
+    /// What has the names of some of these. It is not shown.
+    document: Option<Document>,
 }
 
 impl Listing {
@@ -46,6 +49,15 @@ impl Listing {
     /// The members, in the order of their names.
     pub fn members(&self) -> impl Iterator<Item = &Member> {
         self.members.values()
+    }
+
+    /// Whether it has no members.
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    pub(super) fn document(&self) -> Option<&Document> {
+        self.document.as_ref()
     }
 }
 
@@ -116,9 +128,14 @@ impl Tree {
     /// Forgets the listing that `path` is in, after a change to its attributes.
     pub(super) fn forget_listing_of(&self, path: &StoragePath) {
         if let Some((parent, _)) = path.split() {
-            let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-            listings.remove(&parent);
+            self.forget_listing(&parent);
         }
+    }
+
+    /// Forgets the listing of the directory at `path`.
+    pub(super) fn forget_listing(&self, path: &StoragePath) {
+        let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        listings.remove(path);
     }
 
     /// Notes that this program has put `member` at `path`, instead of what was there.
@@ -131,6 +148,13 @@ impl Tree {
         self.change_listing_of(path, |members| {
             // Nobody else could be asked when a directory was last modified.
             let is_known = !member.directory || member.modified.is_some();
+            // It may have been listed before it was known what it was to be called.
+            let chosen = name_of(&member.url).filter(|chosen| *chosen != member.name);
+            if let Some(chosen) = chosen {
+                if members.get(&chosen).is_some_and(|m| m.url == member.url) {
+                    members.remove(&chosen);
+                }
+            }
             is_known.then(|| members.insert(member.name.clone(), member))
         });
         self.nodes().put(path.clone(), node);
@@ -169,21 +193,52 @@ impl Tree {
         path: &StoragePath,
         change: impl FnOnce(&mut BTreeMap<String, Member>) -> Option<T>,
     ) {
-        let Some((directory, _)) = path.split() else {
-            return;
-        };
+        if let Some((directory, _)) = path.split() {
+            self.change_listing(&directory, |listing| {
+                change(&mut listing.members).filter(|_| !listing.hides_some)
+            });
+        }
+    }
+
+    fn change_listing<T>(
+        &self,
+        directory: &StoragePath,
+        change: impl FnOnce(&mut Listing) -> Option<T>,
+    ) {
         let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = listings.get(&directory).cloned() else {
+        let Some(slot) = listings.get(directory).cloned() else {
             return;
         };
         let changed = slot.try_lock().ok().and_then(|mut latest| {
             let listing = latest.as_mut()?.result.as_mut().ok()?;
-            let listing = Arc::make_mut(listing);
-            change(&mut listing.members).filter(|_| !listing.hides_some)
+            change(Arc::make_mut(listing))
         });
         if changed.is_none() {
-            listings.remove(&directory);
+            listings.remove(directory);
         }
+    }
+
+    /// Notes that this program has written the names in a directory into this `document`, or deleted it.
+    pub(super) fn has_document(&self, directory: &StoragePath, document: Option<Document>) {
+        let is_known = document.as_ref().is_none_or(Document::has_version);
+        self.change_listing(directory, |listing| {
+            listing.document = document;
+            is_known.then_some(()) // or the next change could overwrite what others have noted
+        });
+    }
+
+    /// Whether the last listing of a directory came with a name for what is at `url`.
+    pub(super) fn has_name_for(&self, directory: &StoragePath, url: &Url) -> bool {
+        let listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = listings.get(directory).cloned();
+        drop(listings);
+        slot.is_some_and(|slot| {
+            let latest = slot.try_lock().ok();
+            let listing = latest
+                .as_ref()
+                .and_then(|l| l.as_ref()?.result.as_ref().ok());
+            listing.is_some_and(|l| l.document.as_ref().is_some_and(|d| d.has(url)))
+        })
     }
 
     /// Notes that this program has replaced the content of the file at `path`.
@@ -232,7 +287,9 @@ impl Storage {
 
     async fn fetch_listing(&self, path: &StoragePath) -> Result<Listing> {
         let container = self.container_url(path).await?;
+        let names_before = self.names.changes_in(path);
         let mut listing = Listing::default();
+        let (mut first, mut members) = (None, Vec::new());
         let mut read = HashSet::new();
         let mut next = Some(container.clone());
         while let Some(url) = next.filter(|url| !read.contains(url)) {
@@ -248,11 +305,8 @@ impl Storage {
                 listing.beside = self.beside(&page);
             }
             read.insert(url);
-            for member in listing::parse(&page, &body)? {
-                if member.url != container && self.is_ours(&member.url) {
-                    self.add_member(path, member, &mut listing);
-                }
-            }
+            let listed = listing::parse(&page, &body)?.into_iter();
+            members.extend(listed.filter(|m| m.url != container && self.is_ours(&m.url)));
             next = page.link("next").map(|link| link.href.clone());
             if let Some(url) = next.as_ref().filter(|url| !self.is_ours(url)) {
                 let message = format!(
@@ -261,6 +315,14 @@ impl Storage {
                 );
                 return Err(Error::new(ErrorKind::Io, message));
             }
+            first.get_or_insert(page);
+        }
+        if let Some(page) = first {
+            let names = self.give_names(path, &page, &mut members, &names_before);
+            (listing.document, listing.hides_some) = names.await?;
+        }
+        for member in members {
+            self.add_member(path, member, &mut listing);
         }
         Ok(listing)
     }
@@ -292,15 +354,25 @@ impl Storage {
             Ok(listing) => Ok(listing.get(name).cloned()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None), // no directory, no member
             // The listing is private, but the member may not be.
-            Err(e) if e.kind() == ErrorKind::Forbidden => self.probe(path, name).await,
+            Err(e) if e.kind() == ErrorKind::Forbidden => self.probe(path, &parent, name).await,
             Err(e) => Err(e),
         }
     }
 
-    /// Looks for `path` where a server whose URLs mirror the hierarchy would keep it.
-    async fn probe(&self, path: &StoragePath, name: &str) -> Result<Option<Member>> {
-        for container in [false, true] {
+    /// Looks for `path`, which is `name` in the directory `parent`, where a server whose URLs mirror the hierarchy
+    /// would keep it, or where this one is known to.
+    async fn probe(
+        &self,
+        path: &StoragePath,
+        parent: &StoragePath,
+        name: &str,
+    ) -> Result<Option<Member>> {
+        let known = self.names.place_of(parent, name);
+        let guesses = [false, true].map(|container| {
             let guess = conventional_url(&self.root, path, container);
+            (known.clone().unwrap_or(guess), container)
+        });
+        for (guess, container) in guesses {
             let found = match self.head(&guess).await {
                 Ok(found) => found,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,

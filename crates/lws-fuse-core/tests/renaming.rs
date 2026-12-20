@@ -162,22 +162,25 @@ async fn what_cannot_be_renamed_stays_as_it_is() {
 }
 
 #[tokio::test]
-async fn a_name_that_the_server_has_changed_is_followed() {
+async fn a_name_that_the_server_does_not_take_is_kept_all_the_same() {
     let server = MockServer::start().await;
     server.put_file("/alice/a.txt", "a");
     server.put_file("/alice/d/x.txt", "x");
     server.set(|s| s.rename_on_create = true);
     let vfs = Mounted::of(&server);
-    assert_eq!(vfs.size("/b.txt-srv").await, None);
     let now = rename(&vfs, "/a.txt", "/b.txt").await.unwrap();
-    assert_eq!(now, "/b.txt-srv");
+    assert_eq!(now, "/b.txt");
     assert_eq!(vfs.size(&now).await, Some(1));
-    assert_eq!(rename(&vfs, "/d", "/e").await.unwrap(), "/e-srv");
-    let expected = ["/b.txt-srv=a", "/e-srv/x.txt-srv=x"];
+    assert_eq!(vfs.size("/b.txt-srv").await, None);
+    assert_eq!(rename(&vfs, "/d", "/e").await.unwrap(), "/e");
+    let expected = ["/b.txt=a", "/e/x.txt=x"];
     assert_eq!(everything(&vfs).await, expected);
+    assert_eq!(server.text("/alice/e-srv/x.txt-srv").as_deref(), Some("x"));
+    vfs.shut_down().await;
+    assert_eq!(everything(&Mounted::of(&server)).await, expected);
 }
 
-/// It must not be copied onto itself then, and deleted.
+/// It must not be copied onto itself then, and deleted. Nothing has to be: it is only shown under that name.
 #[tokio::test]
 async fn a_file_can_be_given_the_name_that_the_server_is_giving_it() {
     let server = MockServer::start().await;

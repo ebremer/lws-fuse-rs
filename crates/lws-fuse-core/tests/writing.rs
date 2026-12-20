@@ -143,15 +143,17 @@ async fn a_new_resource_is_known_at_once() {
 }
 
 #[tokio::test]
-async fn a_name_the_server_chooses_is_followed() {
+async fn a_name_that_the_server_does_not_take_is_kept_all_the_same() {
     let server = MockServer::start().await;
     server.set(|s| s.rename_on_create = true);
     let client = Client::of(&server);
     let stored = client.saved("/wanted.txt", "x", &Expected::Nothing).await;
-    assert_eq!(stored.path, path("/wanted.txt-srv"));
+    assert_eq!(stored.path, path("/wanted.txt"));
     assert_eq!(server.text("/alice/wanted.txt-srv").as_deref(), Some("x"));
     let directory = client.storage.create_directory(&path("/d")).await;
-    assert_eq!(directory.unwrap(), path("/d-srv"));
+    assert_eq!(directory.unwrap(), path("/d"));
+    assert_eq!(client.names("/").await, ["d", "wanted.txt"]);
+    assert!(server.exists("/alice/d-srv/"));
 }
 
 #[tokio::test]
@@ -334,7 +336,14 @@ async fn nothing_is_overwritten_by_creating_with_put() {
     // What has the URL is in another directory, as if it had been moved there.
     server.add_file("/alice/b.txt", "/alice/d/", "moved", "text/plain");
     let stored = client.saved("/b.txt", "mine", &Expected::Nothing).await;
-    assert_eq!(stored.path, path("/b.txt-srv"), "the server has to choose");
+    assert_eq!(stored.path, path("/b.txt"));
+    let chosen = server.text("/alice/b.txt-srv");
+    assert_eq!(chosen.as_deref(), Some("mine"), "the server has to choose");
+    let elsewhere = client.storage.stat(&path("/b.txt-srv")).await.unwrap();
+    assert_eq!(
+        elsewhere, None,
+        "it was listed so before it was known what it is called"
+    );
     assert_eq!(server.text("/alice/b.txt").as_deref(), Some("moved"));
     let stored = client.saved("/c.txt", "mine", &Expected::Nothing).await;
     assert_eq!(stored.path, path("/c.txt"), "which is only about that URL");
@@ -356,11 +365,17 @@ async fn what_cannot_be_created_with_put_is_posted() {
             client.names("/").await;
             server.fail_next(1, Failure::Status(status));
             let stored = client.saved("/a.txt", "a", &Expected::Nothing).await;
-            assert_eq!(stored.path, path("/a.txt-srv"), "{status}");
+            assert_eq!(stored.path, path("/a.txt"), "{status}");
+            assert!(server.exists("/alice/a.txt-srv"), "{status}");
             let stored = client.saved("/b.txt", "b", &Expected::Nothing).await;
+            assert_eq!(stored.path, path("/b.txt"), "{status}");
             let given_up = only_replaces && !proven;
-            let expected = if given_up { "/b.txt-srv" } else { "/b.txt" };
-            assert_eq!(stored.path, path(expected), "{status}, proven: {proven}");
+            let expected = if given_up {
+                "/alice/b.txt-srv"
+            } else {
+                "/alice/b.txt"
+            };
+            assert!(server.exists(expected), "{status}, proven: {proven}");
             assert_eq!(client.names("/").await.len(), 2 + usize::from(proven));
         }
     }
@@ -377,7 +392,8 @@ async fn a_server_that_never_creates_with_put_is_not_asked_forever() {
         let stored = client
             .saved(&format!("/{i}"), "x", &Expected::Nothing)
             .await;
-        assert_eq!(stored.path, path(&format!("/{i}-srv")));
+        assert_eq!(stored.path, path(&format!("/{i}")));
+        assert!(server.exists(&format!("/alice/{i}-srv")));
     }
     assert_eq!(server.count_method("PUT"), 3);
 
@@ -496,8 +512,14 @@ async fn what_put_creates_has_to_be_what_and_where_it_should() {
             let created = client.storage.create_directory(&path("/d/new")).await;
             created.unwrap()
         };
-        assert_eq!(created, path("/d/new-srv"));
-        assert_eq!(client.names("/d").await, ["new-srv"]);
+        assert_eq!(created, path("/d/new"));
+        assert_eq!(client.names("/d").await, ["new"]);
+        let posted = if file {
+            "/alice/d/new-srv"
+        } else {
+            "/alice/d/new-srv/"
+        };
+        assert!(server.exists(posted), "{posted}");
         assert_eq!(client.names("/").await, ["d"], "deleted again");
         let found = client.storage.stat(&created).await.unwrap().unwrap();
         assert_eq!(found.directory, !file);
@@ -510,7 +532,8 @@ async fn what_put_creates_has_to_be_what_and_where_it_should() {
     client.names("/").await;
     server.fail_next(1, Failure::Status(204));
     let stored = client.saved("/a", "x", &Expected::Nothing).await;
-    assert_eq!(stored.path, path("/a-srv"));
+    assert_eq!(stored.path, path("/a"));
+    assert!(server.exists("/alice/a-srv"));
     assert_eq!(server.count_method("DELETE"), 0);
 }
 
@@ -530,7 +553,8 @@ async fn what_was_misplaced_stays_if_somebody_else_has_changed_it() {
         }
         server.put_file("/alice/new", "theirs");
     });
-    assert_eq!(stored.path, path("/d/new-srv"));
+    assert_eq!(stored.path, path("/d/new"));
+    assert_eq!(server.text("/alice/d/new-srv").as_deref(), Some("mine"));
     assert_eq!(server.text("/alice/new").as_deref(), Some("theirs"));
 }
 
@@ -559,7 +583,8 @@ async fn a_name_that_may_have_a_meaning_for_the_server_is_posted() {
     for name in ["a.txt.acl", "a.txt.acr", ".meta", "A.TXT.DESC"] {
         let p = format!("/{name}");
         let stored = client.saved(&p, "x", &Expected::Nothing).await;
-        assert_eq!(stored.path, path(&format!("{p}-srv")));
+        assert_eq!(stored.path, path(&p));
+        assert!(server.exists(&format!("/alice/{name}-srv")), "{name}");
     }
     assert_eq!(server.count_method("PUT"), 0);
 }
@@ -571,7 +596,7 @@ async fn a_container_whose_url_is_no_prefix_is_posted_to() {
     server.add("/id/7f3a", Some(ROOT));
     let client = Client::of(&server);
     let stored = client.saved("/7f3a/a.txt", "x", &Expected::Nothing).await;
-    assert_eq!(stored.path, path("/7f3a/a.txt-srv"));
+    assert_eq!(stored.path, path("/7f3a/a.txt"));
     assert_eq!(server.requests().last().unwrap(), "POST /id/7f3a");
     assert_eq!(server.count_method("PUT"), 0);
 }

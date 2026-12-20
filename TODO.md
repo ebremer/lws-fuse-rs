@@ -591,10 +591,32 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   for, as servers can store something else than they were sent: `lws-server` writes RDF in its own way. With 1000
   files and the mock, on Linux `cp -r` takes 1.4 s instead of 5.3 s, and `mv` 2.2 s instead of 7.2 s. On Windows
   robocopy takes 1.7 s instead of 7.1 s, and moving them 3.5 s instead of 9.0 s.*
-- [ ] **Remember the name that was asked for,** on servers that only create with `POST`. Programs look for a file
-  under the name they gave it, and fail if the server has chosen another. The mount could answer to both for as long
-  as it runs. But `.git` would then work today, and be `r-git` after the next mount. So a lasting place for the names
-  is needed, such as the linkset.
+- [x] **Remember the name that was asked for,** on servers that only create with `POST`. Programs look for a file
+  under the name they gave it, and fail if the server has chosen another. *Now the mount shows the names that were
+  asked for, after the next mount, too, and on other computers. A directory in which the server has chosen others has a
+  document with them, `lws-fuse-names.json`, to which its linkset leads (`storage/names.rs`).*
+  - *Not in the linkset itself: all of it goes with each answer about the directory as headers, of which `lws-server`
+    takes 2 KiB, and `lwsd` keeps no titles. Nor in the linksets of the files, which would have to be read one by one.*
+  - *The listing tells the document by its media type, `application/x.lws-fuse.names+json`, so a directory without one
+    costs no request more. With one it costs one, and on servers of drafts before 14 December 2026 two, for the linkset.*
+  - *It only counts if the linkset of the directory leads to it. Otherwise anybody who may only add files could have the
+    files of others look like something else. Where the user may not change the links, the names last as long as the
+    mount, and lws-fuse says so.*
+  - *It is written two seconds after a change, so that the names of what programs only need for a moment, such as vim's
+    swap files, are never noted. Two computers merge their names, and the first to note one has it. What has the name of
+    the server keeps it: a name is only given if nothing is shown under it.*
+  - *A rename to the name that the server has given copies nothing: only the other name goes.*
+  - *The tests for this found two faults. A directory renamed in that way left its names behind. And in a build for
+    debugging, saving a file on a server that wants a token and gives other names took more than the 1 MiB of stack that
+    the threads of WinFsp have: the program ended. Now they, the main thread and those of tokio have 8 MiB, which is only
+    taken as it is used.*
+  - *The tests guard this: of 60 deliberate breakages, 45 were caught at first, and 7 after more tests were added. Six make
+    no difference but for a request now and then, one needs two clients at the same moment and a linkset without an
+    `ETag`, and one showed a rule that was not needed.*
+  - *Checked on 2026-12-20 with the programs of P10-1 on Windows and Linux. On `lwsd`, where 7 steps failed before (vim,
+    rsync, git, `rm -r`, and a name that begins with a dot), none fails now. On Halcyon none does either: in a storage
+    whose URLs follow the folders, and on Linux in one that names everything after a number of its own. A fresh mount
+    showed the same each time.*
 - [x] **Renaming without holding up the drive** on Windows: answer at once, and copy in the background. Failures
   could then only be logged.
   - *A rename that is done within a second is as before, with its errors. Only then is it answered, and looks done:
@@ -628,9 +650,10 @@ while it uploaded 60 MB, with another file still open: the next mount uploaded t
   drive with it.
 - **Servers change names** of what is created with `POST`. `lws-server` and `lwsd` replace all but the simplest
   characters, and neither decodes the percent-encoding that `Slug` has for the others (RFC 5023, 9.7.1): `é`
-  becomes `C3-A9` or `C3A9`. `lwsd` also allows no name that begins with a dot. Programs that look for a file under
-  the name they gave it then fail: on `lwsd`, vim leaves its backups behind, and git and rsync do not work.
-  `lws-server` keeps names with `PUT`, but for those with a `%`. The drafts do not mention `Slug` any more.
+  becomes `C3-A9` or `C3A9`. `lwsd` also allows no name that begins with a dot, and Halcyon none at all in its opaque
+  storages. `lws-server` keeps names with `PUT`, but for those with a `%`. The drafts do not mention `Slug` any more.
+  lws-fuse shows the names that were given all the same, and notes them in a document in the directory (section 6).
+  Other clients see the server's names, and that document.
 - **Only two servers were tried,** and one of them has the same author as this client.
 
 ## 8. Out of scope

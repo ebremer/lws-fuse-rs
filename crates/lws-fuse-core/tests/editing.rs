@@ -377,25 +377,34 @@ async fn an_old_handle_of_a_file_that_is_gone_changes_no_other() {
     assert!(vfs.saved().is_empty());
 }
 
-/// The name can also come from the server, or with a file that it moves there.
+/// The name can also come from the server, if somebody else has just taken the one that was asked for, or with a file
+/// that it moves there.
 #[tokio::test]
 async fn an_old_handle_does_not_change_what_gets_the_name_by_chance() {
     for moved in [false, true] {
         let server = MockServer::start().await;
         server.mkdir("/alice/a/");
         let vfs = Mounted::of(&server);
-        if moved {
+        // The old one is called as the new one will be.
+        let (name, url) = if moved {
             server.set(|s| s.movable = vec!["DataResource"]);
             vfs.save_new("/a/f.txt", "new").await.unwrap();
+            ("/f.txt", "/alice/f.txt")
         } else {
             server.set(|s| s.rename_on_create = true);
-        }
-        let mut name = path("/f.txt");
-        let old = vfs.create(name.clone()).await.unwrap();
+            ("/f.txt-srv", "/alice/f.txt-srv-srv")
+        };
+        let old = vfs.create(path(name)).await.unwrap();
         vfs.write(&old, "old").await;
         vfs.close(&old).await.unwrap();
-        name = vfs.path_of(&old);
-        server.remove(&format!("/alice{}", name.as_str()));
+        let name = vfs.path_of(&old);
+        server.remove(url);
+        // Until then the old one is still shown, as it was there a moment ago.
+        let started = std::time::Instant::now();
+        while vfs.size(name.as_str()).await.is_some() {
+            assert!(started.elapsed() < PATIENCE);
+            tokio::time::sleep(MOMENT).await;
+        }
         // With a closed handle of its own, as it would be on Windows.
         let new = if moved {
             let new = vfs.open(path("/a/f.txt"));
@@ -405,6 +414,8 @@ async fn an_old_handle_does_not_change_what_gets_the_name_by_chance() {
         } else {
             let new = vfs.create(path("/f.txt")).await.unwrap();
             vfs.write(&new, "new").await;
+            // So the new one goes by the name that the server gives it.
+            server.put_file("/alice/f.txt", "theirs");
             vfs.close(&new).await.unwrap();
             new
         };
@@ -1269,7 +1280,7 @@ async fn everyday_work_does_not_depend_on_the_urls() {
 }
 
 #[tokio::test]
-async fn a_file_goes_by_the_name_the_server_chose() {
+async fn a_file_keeps_its_name_where_the_server_gives_it_another() {
     let server = MockServer::start().await;
     server.set(|s| s.rename_on_create = true);
     let vfs = Mounted::of(&server);
@@ -1277,14 +1288,17 @@ async fn a_file_goes_by_the_name_the_server_chose() {
     let other = vfs.open(path("/x.txt"));
     vfs.write(&file, "x").await;
     vfs.close(&file).await.unwrap();
-    assert_eq!(other.path(), path("/x.txt-srv"));
-    assert_eq!(vfs.names("/").await, ["x.txt-srv"]);
-    assert_eq!(vfs.size("/x.txt").await, None);
+    assert_eq!(other.path(), path("/x.txt"));
+    assert_eq!(vfs.names("/").await, ["x.txt"]);
+    assert_eq!(vfs.size("/x.txt-srv").await, None);
     vfs.write(&other, "y").await;
-    assert_eq!(vfs.size("/x.txt-srv").await, Some(2));
+    assert_eq!(vfs.size("/x.txt").await, Some(2));
     vfs.close(&other).await.unwrap();
     assert_eq!(server.text("/alice/x.txt-srv").as_deref(), Some("xy"));
-    assert_eq!(server.created().len(), 1);
+    assert_eq!(server.created()[0], "/alice/x.txt-srv");
     let directory = vfs.create_dir(&path("/d")).await.unwrap();
-    assert_eq!(directory, path("/d-srv"));
+    assert_eq!(directory, path("/d"));
+    assert!(server.exists("/alice/d-srv/"));
+    vfs.shut_down().await;
+    assert_eq!(Mounted::of(&server).names("/").await, ["d", "x.txt"]);
 }
