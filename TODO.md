@@ -591,6 +591,9 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *What fails for now is tried again, since nobody can be told. What the server refuses has its old name again.*
   - *The rename of 900 files on `lws-server` was answered after 1.0 s. Meanwhile another program could read, write and
     list on the drive, and waited 1.1 s at most.*
+  - *A directory that was read just when such a rename ended could show the old name once more, next to the new one. It is
+    read again now if the renames have changed meanwhile. Found on 2026-12-20, as a test failed now and then: 22 of 400
+    times under load before that, and never in 400 times after it.*
 - [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
 
 *The tests guard what was done here on 2026-12-19 (recovery, listings and renames): of 118 deliberate breakages, 84 were

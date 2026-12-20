@@ -233,18 +233,23 @@ impl Vfs {
     /// What is in the directory at `path`, in the order of the names. That includes the files created
     /// here that have not been uploaded yet.
     pub async fn read_dir(&self, path: &StoragePath) -> Result<Vec<Entry>> {
-        let mut entries = loop {
+        let (mut entries, (gone, come)) = loop {
+            let changes = self.renames.changes_in(path);
             let place = self.renames.place_of(path).ok_or_else(|| missing(path))?;
-            match self.entries_of(&place).await {
+            let entries = match self.entries_of(&place).await {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     if !self.renames.is_elsewhere(path, Some(&place)).await {
                         return Err(e);
                     }
+                    continue;
                 }
-                entries => break entries?,
+                entries => entries?,
+            };
+            // What has been renamed meanwhile can still have its old name in there.
+            if self.renames.changes_in(path) == changes {
+                break (entries, changes);
             }
         };
-        let (gone, come) = self.renames.changes_in(path);
         entries.retain(|entry| !gone.contains(&entry.name) && !come.contains(&entry.name));
         for name in come {
             let info = self.stat(&path.child(&name)?).await;
