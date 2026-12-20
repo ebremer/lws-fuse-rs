@@ -161,8 +161,6 @@ is told that it is not allowed to, and the log says why.
 - **Symbolic and hard links, extended attributes, and locks** that other computers would notice.
 - **Dates** that you set. The server has its own.
 - **The free space.** A very large one is shown, as the server does not say.
-- **On Windows, changes through mapped memory that surely arrive.** If such a file was changed before in the same mount, they
-  can end up in `.lws/recovery` instead. Few programs write that way.
 
 Some servers store RDF, such as `.ttl` files, as data rather than as text. What you read back then says the same, but
 is written differently, and something that is not valid is refused.

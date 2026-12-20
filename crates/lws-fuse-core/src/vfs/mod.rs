@@ -6,6 +6,7 @@ mod files;
 mod journal;
 mod media_type;
 mod open_file;
+mod open_files;
 mod read_ahead;
 mod recovery;
 mod renames;
@@ -26,6 +27,7 @@ use crate::{Error, ErrorKind, Result, StoragePath};
 use backups::Backups;
 use journal::Spool;
 use open_file::OpenFile;
+use open_files::OpenFiles;
 use read_ahead::Block;
 use renames::Renames;
 
@@ -82,7 +84,7 @@ pub struct Options {
     /// broken, and is not uploaded by itself.
     pub started: Option<SystemTime>,
     /// How long to wait for something to be written to a file that has been cleared or created, before
-    /// it is uploaded empty.
+    /// it is uploaded empty; and for more changes to a file that nobody has open, as Windows makes them.
     pub empty_delay: Duration,
     /// How long to wait after a failed upload before trying again; twice that after the next failure,
     /// and so on.
@@ -110,9 +112,6 @@ impl Default for Options {
         }
     }
 }
-
-/// The files that are open, or still have changes to upload, by path.
-type OpenFiles = HashMap<StoragePath, Arc<OpenFile>>;
 
 /// A mounted storage.
 pub struct Vfs {
@@ -308,9 +307,9 @@ impl Vfs {
 
     /// The open files in the directory at `path`, and in those below it.
     fn open_in(&self, path: &StoragePath) -> Vec<(StoragePath, Arc<OpenFile>)> {
-        let files = self.files();
-        let below = files.iter().filter(|(p, _)| *p != path && path.contains(p));
-        below.map(|(p, open)| (p.clone(), open.clone())).collect()
+        let mut open = self.files().at(path);
+        open.retain(|(p, _)| p != path);
+        open
     }
 
     /// A listed member, whose size is asked for if the listing leaves it out. `None` if it has gone

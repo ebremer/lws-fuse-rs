@@ -489,11 +489,16 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
     a rule that was not needed, one makes no difference, and one needs a disk that is full at the right moment. `xdelta3` has
     made the right file from each of 144 patches. Checked on 2026-12-20 with Halcyon, on Windows and Linux: files of 60 MB, a
     database, JSON and Turtle, in storages of all three kinds.*
-- [ ] **On Windows, changes through mapped memory may not arrive.** It seems that Windows writes them through the handle with
-  which a file was first mapped, such as that of a virus scanner. If that is closed, and the file was changed and uploaded
-  since, they are taken for changes to the older version. That is a conflict, so they end up in the recovery directory,
-  and the mount does not show them. It has been so since Phase 4, and was found on 2026-12-20. What is written through a
-  closed handle has to go to whoever has the file open now. A file that was only opened once is not concerned.
+- [x] **On Windows, changes through mapped memory did not always arrive.** Windows reads and writes them through the handle
+  with which it first had the file in memory, which is mostly one that was closed long ago. If others had changed the file
+  since, such changes were made to the older version. That was a conflict, so they ended up in the recovery directory. *As
+  long as there is any handle on a file, closed or not, there is only one state for it now, which follows the file when it
+  is renamed. What is written through a closed handle is uploaded by itself, as Windows may never say that it is done.*
+  - *Windows also kept what it had in memory of a closed file. With the next change it would have written that back, over
+    what another computer had changed since. WinFsp has a setting to write everything out and drop it when a file is closed
+    (`FlushAndPurgeOnCleanup`), and that is on now.*
+  - *What a program changes in memory after a conflict is refused, until somebody opens the file again. Before, it was lost
+    without a word.*
 - [ ] **The first change downloads the whole file,** although a patch would not need the rest of it. Then only what is read
   would have to be there, and the local copy would have holes. But what is saved in the recovery directory has to be
   complete, and so has what is renamed.

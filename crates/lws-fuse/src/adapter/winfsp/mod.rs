@@ -81,6 +81,9 @@ pub fn mount(vfs: Arc<Vfs>, runtime: Handle, mount_point: &str) -> Result<Mount,
         .set_sector_size(4096)
         .set_sectors_per_allocation_unit(1)
         .set_max_component_length(255)
+        // Or Windows keeps what it had in memory of a closed file, and writes that back with the next change that
+        // a program makes there, over what another computer has changed since.
+        .set_flush_and_purge_on_cleanup(true)
         // As long as possible, for a directory that has to be copied to be renamed.
         .set_irp_timeout(LONGEST_OPERATION);
     let _ = params.volume_params.set_file_system_name(u16cstr!("LWS"));

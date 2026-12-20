@@ -4,17 +4,24 @@
 
 mod common;
 
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Write};
+use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::process::Command;
+use std::ptr::null;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use common::{Mounted, PATIENCE};
 use lws_mock::MockServer;
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    PAGE_READWRITE, UnmapViewOfFile,
 };
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -80,6 +87,119 @@ async fn what_is_changed_in_memory_is_uploaded_when_the_file_is_closed() {
     let text = server.text("/alice/mapped.txt");
     assert_eq!(text.as_deref(), Some("In the File"), "without waiting");
     assert_eq!(server.uploads("/alice/mapped.txt"), 1);
+}
+
+/// A file that is mapped into memory, as far as it goes.
+struct Mapped {
+    memory: MEMORY_MAPPED_VIEW_ADDRESS,
+    size: usize,
+}
+
+impl Mapped {
+    fn new(file: &File) -> Self {
+        let size = file.metadata().unwrap().len() as usize;
+        // SAFETY: the handles are open, and the pointers that are null can be.
+        let memory = unsafe {
+            let file = file.as_raw_handle();
+            let mapping = CreateFileMappingW(file, null(), PAGE_READWRITE, 0, 0, null());
+            assert!(!mapping.is_null(), "{}", std::io::Error::last_os_error());
+            let memory = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
+            assert!(
+                !memory.Value.is_null(),
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            CloseHandle(mapping);
+            memory
+        };
+        Self { memory, size }
+    }
+
+    /// Changes it there, and has Windows write that to the file.
+    fn change(&self, at: usize, data: &str) {
+        assert!(at + data.len() <= self.size);
+        // SAFETY: this is within what is mapped, and nobody else uses it.
+        let flushed = unsafe {
+            let place = self.memory.Value.cast::<u8>().add(at);
+            place.copy_from(data.as_ptr(), data.len());
+            FlushViewOfFile(place.cast(), data.len())
+        };
+        assert_ne!(flushed, 0, "{}", std::io::Error::last_os_error());
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: it is mapped, and not used any more.
+        unsafe { UnmapViewOfFile(self.memory) };
+    }
+}
+
+/// Windows writes what is changed in memory through the handle with which the file was first mapped. That can be
+/// closed since, and others can have changed the file: here, or on another computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_changed_in_memory_goes_to_the_newest_version() {
+    const SIZE: usize = 60_000;
+    const URL: &str = "/alice/f.bin";
+    let server = MockServer::start().await;
+    let content = RefCell::new(vec![b'.'; SIZE]);
+    server.put_file(URL, content.borrow().clone());
+    let mounted = Mounted::new(&server.root(), &[]);
+    let open = || {
+        let mut options = OpenOptions::new();
+        let opened = options.read(true).write(true).open(mounted.path("f.bin"));
+        opened.unwrap()
+    };
+    let expect = |at: usize, data: &str| {
+        content.borrow_mut()[at..at + data.len()].copy_from_slice(data.as_bytes());
+    };
+    let arrives = async |what: &str| {
+        let started = Instant::now();
+        while server.content(URL).unwrap() != *content.borrow() {
+            assert!(started.elapsed() < PATIENCE, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let write = |at: usize, data: &str| {
+        let mut file = open();
+        std::io::copy(&mut file, &mut std::io::sink()).unwrap();
+        file.seek(SeekFrom::Start(at as u64)).unwrap();
+        file.write_all(data.as_bytes()).unwrap();
+        expect(at, data);
+    };
+    let change_in_memory = |at: usize, data: &str| {
+        let file = open();
+        Mapped::new(&file).change(at, data);
+        expect(at, data);
+    };
+
+    for (at, what) in [(1_000, "first"), (2_000, "second")] {
+        write(at, "written");
+        arrives(&format!("what was written {what}")).await;
+        change_in_memory(at + 20_000, "mapped");
+        arrives(&format!("what was changed in memory {what}")).await;
+    }
+
+    // Another computer changes it next to what is changed here then.
+    expect(30_000, "theirs");
+    server.put_file(URL, content.borrow().clone());
+    change_in_memory(30_010, "ours");
+    arrives("both").await;
+
+    // It stays in memory after it has been closed.
+    let file = open();
+    let memory = Mapped::new(&file);
+    drop(file);
+    memory.change(40_000, "late");
+    expect(40_000, "late");
+    arrives("what was changed after it had been closed").await;
+    write(3_000, "written");
+    arrives("what was written meanwhile").await;
+    memory.change(50_000, "later");
+    expect(50_000, "later");
+    arrives("what was changed after that").await;
+    drop(memory);
+    assert!(mounted.saved().is_empty(), "there was no conflict");
 }
 
 /// Programs reserve space for a file before they write it, which does not make it longer.

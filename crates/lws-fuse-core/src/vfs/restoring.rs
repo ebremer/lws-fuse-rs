@@ -83,14 +83,14 @@ impl Vfs {
         };
         {
             let mut files = self.files();
-            if files.contains_key(&path) {
+            if files.get(&path).is_some() {
                 let last = open.state().rescued.pop();
                 last.and_then(|last| last.note)
                     .into_iter()
                     .for_each(Note::delete);
                 return info!("{copy} has an earlier version of {path}, which is not uploaded");
             }
-            files.insert(path.clone(), open.clone());
+            files.add(path.clone(), open.clone());
         }
         info!(
             "{path} was not uploaded the last time, so that is done now. Until then it is {copy}"

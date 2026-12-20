@@ -15,7 +15,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info, warn};
 
 use super::journal::LocalFile;
-use super::open_file::{OpenFile, Pending, Position, Rescued, are_equal};
+use super::open_file::{OpenFile, Pending, Position, Rescued, State, are_equal};
 use super::read_ahead::ReadAhead;
 use super::recovery::{self, Note};
 use super::{Info, Vfs, media_type};
@@ -34,7 +34,8 @@ const UPLOADS_AT_ONCE: usize = 8;
 /// A handle on an open file. It has to be [closed](Vfs::close).
 pub struct File {
     open: Arc<OpenFile>,
-    ahead: AsyncMutex<ReadAhead>,
+    /// What was read ahead, and how often the file had [begun again](State::renew) by then.
+    ahead: AsyncMutex<(u64, ReadAhead)>,
     /// Something was changed through this handle.
     changed: AtomicBool,
     closed: AtomicBool,
@@ -86,10 +87,9 @@ impl Vfs {
         let mut files = self.files(); // so that what is renamed does not get there meanwhile
         let path = self.renames.place_of(&path).unwrap_or(path);
         let known = self.recent().attributes(&path).flatten();
-        let open = files.entry(path.clone());
-        let open = open.or_insert_with(|| Arc::new(OpenFile::existing(path, known)));
+        let open = files.open(path, known);
         open.handles.fetch_add(1, Ordering::Relaxed);
-        File::on(open.clone(), false)
+        File::on(open, false)
     }
 
     /// Creates a file and opens it. The server only gets it once it is closed.
@@ -116,21 +116,20 @@ impl Vfs {
         if self.find(&path).await?.is_some() {
             return Err(exists());
         }
-        let open = OpenFile::new(path.clone(), &self.spool);
-        let open = Arc::new(open.map_err(|e| local(&path, &e))?);
-        open.handles.fetch_add(1, Ordering::Relaxed);
+        let empty = LocalFile::new(&self.spool).map_err(|e| local(&path, &e))?;
         let mut files = self.files();
         if self.renames.place_of(shown).as_ref() != Some(&path) {
             return Ok(None);
         }
-        if let Some(present) = files.get(&path) {
-            let mut present = present.state();
-            if present.length().is_some() {
+        if let Some(present) = files.get(&path).cloned() {
+            if present.state().length().is_some() {
                 return Err(exists()); // created just now
             }
-            present.let_go(); // open here, but deleted on the server
+            files.let_go(&path); // open here, but deleted on the server
         }
-        files.insert(path.clone(), open.clone());
+        let open = files.open(path.clone(), None);
+        open.state().create(empty);
+        open.handles.fetch_add(1, Ordering::Relaxed);
         drop(files);
         self.backups.replaced(&path, self.options.save_time);
         Ok(Some(File::on(open, true)))
@@ -192,6 +191,11 @@ impl Vfs {
         length: usize,
     ) -> Result<Vec<u8>> {
         let mut ahead = file.ahead.lock().await;
+        let renewed = file.open.state().renewed;
+        if ahead.0 != renewed {
+            *ahead = (renewed, ReadAhead::default()); // what was read is of an older version
+        }
+        let ahead = &mut ahead.1;
         let changes = {
             let recent = self.recent();
             if ahead.is_new() {
@@ -219,29 +223,56 @@ impl Vfs {
     /// Writes to a file, and returns how much was written: less than all of `data` only with
     /// [`Position::Within`].
     pub async fn write(&self, file: &File, position: Position, data: &[u8]) -> Result<usize> {
-        self.load(&file.open).await?;
-        if file.closed.load(Ordering::Relaxed) && !file.open.state().is_gone() {
-            // Windows may write what was changed in memory only now. Back on the table, it is uploaded
-            // even if the handle is not closed again.
-            let mut files = self.files();
-            let place = files.entry(file.path());
-            place.or_insert_with(|| file.open.clone());
-        }
-        file.changed.store(true, Ordering::Relaxed);
-        let mut state = file.open.state();
-        let written = state.write(position, data, &self.spool);
-        written.map_err(|e| local(&state.path, &e))
+        let write = |state: &mut State| state.write(position, data, &self.spool);
+        self.change(file, true, write).await
     }
 
     /// Cuts a file off at `size`, or fills it up with zeros.
     pub async fn resize(&self, file: &File, size: u64) -> Result<()> {
-        if size > 0 {
-            self.load(&file.open).await?; // to clear a file, its content is not needed
-        }
+        let resize = |state: &mut State| state.resize(size, &self.spool);
+        self.change(file, size > 0, resize).await // to clear a file, its content is not needed
+    }
+
+    /// Makes a change to the local copy of a file. If it `needs_copy`, there has to be one.
+    ///
+    /// Windows may write what was changed in memory only after the handle was closed. It may never say that it is
+    /// done with that, so such changes are uploaded after a moment without any.
+    async fn change<T>(
+        &self,
+        file: &File,
+        needs_copy: bool,
+        make: impl FnOnce(&mut State) -> io::Result<T>,
+    ) -> Result<T> {
+        let open = &file.open;
+        let is_late = file.closed.load(Ordering::Relaxed);
+        let mut state = loop {
+            if needs_copy {
+                self.load(open).await?;
+            }
+            let mut files = self.files();
+            if is_late && files.is_closed(open) {
+                if open.state().is_gone() {
+                    let message = format!(
+                        "{} has been changed on the server as well, so no more changes are made to it",
+                        file.path()
+                    );
+                    return Err(Error::new(ErrorKind::Changed, message));
+                }
+                files.take_back(open);
+            }
+            let state = open.state();
+            if !needs_copy || state.length().is_some() {
+                break state;
+            }
+            // Somebody has just opened it, and begins with what the server has.
+        };
         file.changed.store(true, Ordering::Relaxed);
-        let mut state = file.open.state();
-        let resized = state.resize(size, &self.spool);
-        resized.map_err(|e| local(&state.path, &e))
+        let made = make(&mut state).map_err(|e| local(&state.path, &e));
+        drop(state);
+        if is_late {
+            self.upload_later(open, self.options.empty_delay); // unless somebody has it open, who will close it
+        }
+        made
     }
 
     /// As [`resize`](Self::resize), for a file that need not be open.
@@ -382,7 +413,7 @@ impl Vfs {
     pub(super) fn drop_unused(&self, open: &Arc<OpenFile>) {
         let mut files = self.files();
         if open.handles.load(Ordering::Relaxed) == 0 && !open.state().is_changed() {
-            remove(&mut files, open);
+            files.close(open);
         }
     }
 
@@ -547,14 +578,9 @@ impl Vfs {
     fn settle(&self, open: &Arc<OpenFile>, changes: u64, stored: Stored) {
         let mut files = self.files();
         let path = open.state().path.clone();
-        if stored.path != path && remove(&mut files, open) {
-            let place = files.entry(stored.path.clone());
-            place.or_insert_with(|| open.clone());
-        }
-        let mut state = open.state();
-        state.is_uploaded(changes, stored.etag.as_deref());
-        state.path = stored.path.clone();
-        drop(state);
+        files.is_at(open, &stored.path);
+        let etag = stored.etag.as_deref();
+        open.state().is_uploaded(changes, etag);
         drop(files);
         self.forget(&path);
         self.forget(&stored.path);
@@ -614,7 +640,7 @@ impl Vfs {
         let path = open.state().path.clone();
         let mut files = self.files();
         if open.handles.load(Ordering::Relaxed) == 0 {
-            remove(&mut files, open);
+            files.close(open);
             open.state().let_go();
         }
         drop(files);
@@ -770,6 +796,7 @@ impl Vfs {
         let open = self.files().get(path).cloned();
         let Some(open) = open else {
             self.storage.delete(path, false).await?;
+            self.files().let_go_closed(path);
             self.forget(path);
             return Ok(());
         };
@@ -783,7 +810,7 @@ impl Vfs {
             Err(e) if e.kind() == ErrorKind::NotFound && has_copy => {} // it was only here
             result => result?,
         }
-        remove(&mut self.files(), &open);
+        self.files().remove(&open);
         open.state().let_go();
         self.forget(&path);
         Ok(())
@@ -860,18 +887,9 @@ impl Vfs {
     }
 
     fn open_files(&self) -> Vec<Arc<OpenFile>> {
-        self.files().values().cloned().collect()
+        let all = self.files().at(&StoragePath::root());
+        all.into_iter().map(|(_, open)| open).collect()
     }
-}
-
-/// Takes a file off the table of open files, and says whether it was there.
-fn remove(files: &mut super::OpenFiles, open: &Arc<OpenFile>) -> bool {
-    let path = open.state().path.clone();
-    let there = files.get(&path).is_some_and(|f| Arc::ptr_eq(f, open));
-    if there {
-        files.remove(&path);
-    }
-    there
 }
 
 /// Leaves it to the user what to do with the changes to a file that were saved.

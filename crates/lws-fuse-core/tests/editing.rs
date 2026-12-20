@@ -221,6 +221,255 @@ async fn what_is_written_after_the_file_was_closed_is_uploaded_too() {
     assert_eq!(text.as_deref(), Some("early, late, last"));
 }
 
+/// Windows keeps the handle with which a file was first mapped into memory, and writes through it what others
+/// change in that, too.
+#[tokio::test]
+async fn an_old_handle_reads_and_writes_the_newest_version() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/f.txt", "first");
+    let vfs = Mounted::of(&server);
+    let old = vfs.open(path("/f.txt"));
+    assert_eq!(vfs.text(&old).await, "first");
+    vfs.write(&old, "!").await;
+    vfs.close(&old).await.unwrap();
+    for (content, expected) in [("second one", "second One"), ("third", "third  O")] {
+        vfs.save("/f.txt", content).await.unwrap();
+        assert_eq!(vfs.text(&old).await, content);
+        let program = vfs.open(path("/f.txt"));
+        assert_eq!(vfs.text(&old).await, content);
+        let written = vfs.vfs.write(&old, Position::At(7), b"O").await;
+        assert_eq!(written.unwrap(), 1);
+        let expected = expected.replace("  ", "\0\0");
+        assert_eq!(vfs.text(&program).await, expected);
+        vfs.close(&program).await.unwrap();
+        assert_eq!(server.text("/alice/f.txt"), Some(expected));
+    }
+    assert!(vfs.saved().is_empty());
+}
+
+/// What was read ahead can be of an older version.
+#[tokio::test]
+async fn an_old_handle_does_not_show_what_it_has_read_before() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/f.txt", "one");
+    let vfs = Mounted::of(&server);
+    let old = vfs.open(path("/f.txt"));
+    assert_eq!(vfs.text(&old).await, "one");
+    vfs.close(&old).await.unwrap();
+    vfs.save("/f.txt", "two").await.unwrap();
+    let program = vfs.open(path("/f.txt"));
+    assert_eq!(vfs.text(&old).await, "two");
+    vfs.close(&program).await.unwrap();
+}
+
+/// Windows may keep the handle for as long as it likes.
+#[tokio::test]
+async fn what_is_written_through_an_old_handle_is_uploaded_by_itself() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    vfs.save_new("/f.txt", "theirs").await.unwrap();
+    let old = vfs.open(path("/f.txt"));
+    vfs.close(&old).await.unwrap();
+    vfs.save("/f.txt", "in memory").await.unwrap();
+    let uploads = server.uploads("/alice/f.txt");
+    for (at, data) in [(0, b"I"), (3, b"M")] {
+        tokio::time::sleep(MOMENT / 4).await; // once it is done with that
+        let write = vfs.vfs.write(&old, Position::Within(at), data);
+        assert_eq!(write.await.unwrap(), 1);
+    }
+    arrives(&server, "/alice/f.txt", "In Memory").await;
+    assert_eq!(server.uploads("/alice/f.txt"), uploads + 1);
+    vfs.close(&old).await.unwrap();
+    assert_eq!(server.uploads("/alice/f.txt"), uploads + 1);
+    drop(old);
+    assert_eq!(vfs.copies(), 0);
+}
+
+#[tokio::test]
+async fn an_old_handle_begins_with_what_others_have_uploaded_once_the_file_is_opened_again() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let old = vfs.create(path("/f.txt")).await.unwrap();
+    vfs.write(&old, "ours").await;
+    vfs.close(&old).await.unwrap();
+    server.put_file("/alice/f.txt", "theirs");
+    let program = vfs.open(path("/f.txt"));
+    let written = vfs.vfs.write(&old, Position::At(0), b"T").await;
+    assert_eq!(written.unwrap(), 1);
+    vfs.close(&program).await.unwrap();
+    assert_eq!(server.text("/alice/f.txt").as_deref(), Some("Theirs"));
+    assert!(vfs.saved().is_empty());
+}
+
+#[tokio::test]
+async fn an_old_handle_follows_the_file_to_its_new_name() {
+    for moved_by_server in [false, true] {
+        let server = MockServer::start().await;
+        if moved_by_server {
+            server.set(|s| s.movable = vec!["DataResource", "Container"]);
+        }
+        server.mkdir("/alice/a/");
+        server.mkdir("/alice/b/");
+        let vfs = Mounted::of(&server);
+        let old = vfs.create(path("/a/f.txt")).await.unwrap();
+        vfs.write(&old, "content").await;
+        vfs.close(&old).await.unwrap();
+        for (from, to, now) in [
+            ("/a/f.txt", "/b/f.txt", "/b/f.txt"),
+            ("/b", "/a/b", "/a/b/f.txt"),
+            ("/a/b/f.txt", "/g.txt", "/g.txt"),
+        ] {
+            vfs.rename(&path(from), &path(to), false).await.unwrap();
+            let program = vfs.open(path(now));
+            vfs.write(&old, "!").await;
+            vfs.close(&program).await.unwrap();
+            // A resource can keep its URL when it is moved, so this looks at it as another computer does.
+            let shown = Mounted::of(&server).shown(now).await;
+            assert_eq!(shown, vfs.text(&old).await, "{from} to {to}");
+        }
+        // Nobody opens it at its new name before that.
+        vfs.rename(&path("/g.txt"), &path("/h.txt"), false)
+            .await
+            .unwrap();
+        vfs.write(&old, "!").await;
+        assert_eq!(vfs.text(&old).await, "content!!!!");
+        arrives(&server, "/alice/h.txt", "content!!!!").await;
+        assert!(vfs.saved().is_empty());
+    }
+}
+
+/// The same name can belong to another file by then.
+#[tokio::test]
+async fn an_old_handle_of_a_file_that_is_gone_changes_no_other() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    for how in ["deleted", "replaced"] {
+        let p = format!("/{how}.txt");
+        let url = format!("/alice/{how}.txt");
+        let old = vfs.create(path(&p)).await.unwrap();
+        vfs.write(&old, "old").await;
+        vfs.close(&old).await.unwrap();
+        if how == "deleted" {
+            vfs.remove_file(&path(&p)).await.unwrap();
+            vfs.write(&old, "!").await;
+            vfs.close(&old).await.unwrap();
+            tokio::time::sleep(MOMENT * 2).await;
+            assert!(!server.exists(&url));
+            vfs.save_new(&p, "new").await.unwrap();
+        } else {
+            vfs.save_new("/new.txt", "new").await.unwrap();
+            let renamed = vfs.rename(&path("/new.txt"), &path(&p), true).await;
+            assert_eq!(renamed.unwrap(), path(&p));
+        }
+        let program = vfs.open(path(&p));
+        vfs.write(&old, "!").await;
+        vfs.close(&old).await.unwrap();
+        vfs.write(&program, "er").await;
+        vfs.close(&program).await.unwrap();
+        tokio::time::sleep(MOMENT * 2).await;
+        assert_eq!(server.text(&url).as_deref(), Some("newer"), "{how}");
+        vfs.write(&old, "!").await; // now that nobody has the other one open
+        tokio::time::sleep(MOMENT * 2).await;
+        assert_eq!(vfs.shown(&p).await, "newer", "{how}");
+        assert_eq!(server.text(&url).as_deref(), Some("newer"), "{how}");
+    }
+    assert!(vfs.saved().is_empty());
+}
+
+/// The name can also come from the server, or with a file that it moves there.
+#[tokio::test]
+async fn an_old_handle_does_not_change_what_gets_the_name_by_chance() {
+    for moved in [false, true] {
+        let server = MockServer::start().await;
+        server.mkdir("/alice/a/");
+        let vfs = Mounted::of(&server);
+        if moved {
+            server.set(|s| s.movable = vec!["DataResource"]);
+            vfs.save_new("/a/f.txt", "new").await.unwrap();
+        } else {
+            server.set(|s| s.rename_on_create = true);
+        }
+        let mut name = path("/f.txt");
+        let old = vfs.create(name.clone()).await.unwrap();
+        vfs.write(&old, "old").await;
+        vfs.close(&old).await.unwrap();
+        name = vfs.path_of(&old);
+        server.remove(&format!("/alice{}", name.as_str()));
+        // With a closed handle of its own, as it would be on Windows.
+        let new = if moved {
+            let new = vfs.open(path("/a/f.txt"));
+            vfs.close(&new).await.unwrap();
+            vfs.rename(&path("/a/f.txt"), &name, false).await.unwrap();
+            new
+        } else {
+            let new = vfs.create(path("/f.txt")).await.unwrap();
+            vfs.write(&new, "new").await;
+            vfs.close(&new).await.unwrap();
+            new
+        };
+        assert_eq!(vfs.path_of(&new), name, "the same as before");
+        vfs.write(&old, "!").await;
+        tokio::time::sleep(MOMENT * 2).await;
+        assert_eq!(vfs.shown(name.as_str()).await, "new");
+        assert!(vfs.saved().is_empty());
+        vfs.write(&new, "er").await;
+        vfs.shut_down().await;
+        assert_eq!(Mounted::of(&server).shown(name.as_str()).await, "newer");
+    }
+}
+
+/// Windows still takes it for the same file.
+#[tokio::test]
+async fn an_old_handle_of_a_file_that_was_deleted_elsewhere_is_one_on_the_new_file() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let old = vfs.create(path("/f.txt")).await.unwrap();
+    vfs.write(&old, "old").await;
+    vfs.close(&old).await.unwrap();
+    server.remove("/alice/f.txt");
+    let new = vfs.create(path("/f.txt")).await.unwrap();
+    vfs.write(&new, "new").await;
+    vfs.write(&old, "er").await;
+    vfs.close(&new).await.unwrap();
+    assert_eq!(server.text("/alice/f.txt").as_deref(), Some("newer"));
+}
+
+/// Without an error, nobody would learn that what comes after a conflict is lost.
+#[tokio::test]
+async fn after_a_conflict_an_old_handle_is_of_use_once_the_file_is_opened_again() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::of(&server);
+    let old = vfs.create(path("/f.txt")).await.unwrap();
+    vfs.write(&old, "ours").await;
+    vfs.close(&old).await.unwrap();
+    server.put_file("/alice/f.txt", "theirs");
+    vfs.write(&old, "!").await;
+    let started = Instant::now();
+    while vfs.saved().is_empty() {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(vfs.saved(), ["ours!"]);
+    let refused = async || vfs.vfs.write(&old, Position::End, b"?").await.map(|_| ());
+    while kind(refused().await).is_none() {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(kind(refused().await), Some(ErrorKind::Changed));
+    assert_eq!(server.text("/alice/f.txt").as_deref(), Some("theirs"));
+    vfs.rename(&path("/f.txt"), &path("/g.txt"), false)
+        .await
+        .unwrap();
+    assert_eq!(kind(refused().await), Some(ErrorKind::Changed), "nor there");
+
+    let program = vfs.open(path("/g.txt"));
+    vfs.write(&old, "!").await;
+    assert_eq!(vfs.text(&program).await, "theirs!");
+    vfs.close(&program).await.unwrap();
+    assert_eq!(server.text("/alice/g.txt").as_deref(), Some("theirs!"));
+    assert_eq!(vfs.saved(), ["ours!"], "that is still the user's");
+}
+
 #[tokio::test]
 async fn a_file_opened_again_begins_with_what_the_server_has() {
     let server = MockServer::start().await;

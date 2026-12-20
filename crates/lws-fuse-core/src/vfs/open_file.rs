@@ -76,6 +76,8 @@ pub(super) struct State {
     pub put_off: u64,
     /// Where the changes were saved when they could not be uploaded.
     pub rescued: Vec<Rescued>,
+    /// How often it began again with what the server has.
+    pub renewed: u64,
 }
 
 /// Changes that were saved in the recovery directory.
@@ -124,11 +126,11 @@ impl Pending {
 }
 
 impl Copy {
-    fn empty(spool: &Arc<Spool>) -> io::Result<Self> {
-        Ok(Self {
-            file: Arc::new(LocalFile::new(spool)?),
+    fn empty(file: LocalFile) -> Self {
+        Self {
+            file: Arc::new(file),
             length: 0,
-        })
+        }
     }
 
     /// The file to make a change in. While an upload reads the present one, that is a copy of it.
@@ -147,38 +149,13 @@ impl Copy {
 impl OpenFile {
     /// A file on the server, of which `known` is known.
     pub fn existing(path: StoragePath, known: Option<Attributes>) -> Self {
-        let (modified, media_type) = known
-            .map(|k| (k.modified, k.media_type))
-            .unwrap_or_default();
-        Self::with(State {
-            path,
-            copy: None,
-            modified,
-            media_type,
-            expected: Expected::Anything,
-            changed: Changes::everything(),
-            replaces: modified,
-            changes: 0,
-            uploaded: 0,
-            complete: false,
-            gone: false,
-            whole: false,
-            failures: 0,
-            kept: None,
-            put_off: 0,
-            rescued: Vec::new(),
-        })
-    }
-
-    /// A new, empty file, still to be uploaded.
-    pub fn new(path: StoragePath, spool: &Arc<Spool>) -> io::Result<Self> {
-        let file = Self::existing(path, None);
-        let mut state = file.state();
-        state.copy = Some(Copy::empty(spool)?);
-        state.expected = Expected::Nothing;
-        state.touch(true);
-        drop(state);
-        Ok(file)
+        Self {
+            handles: AtomicUsize::new(0),
+            state: Mutex::new(State::of(path, known)),
+            loading: AsyncMutex::default(),
+            uploading: AsyncMutex::default(),
+            saving: AsyncMutex::default(),
+        }
     }
 
     /// A file with changes that an earlier run of this program has not uploaded. The last of the `rescued`
@@ -203,22 +180,58 @@ impl OpenFile {
         Ok(restored)
     }
 
-    fn with(state: State) -> Self {
-        Self {
-            handles: AtomicUsize::new(0),
-            state: Mutex::new(state),
-            loading: AsyncMutex::default(),
-            uploading: AsyncMutex::default(),
-            saving: AsyncMutex::default(),
-        }
-    }
-
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl State {
+    /// Of a file on the server, of which `known` is known.
+    fn of(path: StoragePath, known: Option<Attributes>) -> Self {
+        let (modified, media_type) = known
+            .map(|k| (k.modified, k.media_type))
+            .unwrap_or_default();
+        Self {
+            path,
+            copy: None,
+            modified,
+            media_type,
+            expected: Expected::Anything,
+            changed: Changes::everything(),
+            replaces: modified,
+            changes: 0,
+            uploaded: 0,
+            complete: false,
+            gone: false,
+            whole: false,
+            failures: 0,
+            kept: None,
+            put_off: 0,
+            rescued: Vec::new(),
+            renewed: 0,
+        }
+    }
+
+    /// Begins again with what the server has, of which `known` is known. There must not be any changes to upload,
+    /// unless they were given up.
+    pub fn renew(&mut self, known: Option<Attributes>) {
+        let renewed = Self::of(self.path.clone(), known);
+        let before = std::mem::replace(self, renewed);
+        (self.changes, self.uploaded) = (before.changes, before.changes);
+        self.put_off = before.put_off;
+        self.renewed = before.renewed + 1;
+        if !before.gone {
+            self.rescued = before.rescued;
+        } // or else they are the user's, and stay where they are
+    }
+
+    /// Makes this a new file, whose content is the empty `file`, and which is still to be uploaded.
+    pub fn create(&mut self, file: LocalFile) {
+        self.copy = Some(Copy::empty(file));
+        self.expected = Expected::Nothing;
+        self.touch(true);
+    }
+
     /// The size of the local copy, if there is one.
     pub fn length(&self) -> Option<u64> {
         self.copy.as_ref().map(|copy| copy.length)
@@ -441,7 +454,7 @@ impl State {
             Some(copy) if copy.length == size => return Ok(()),
             Some(copy) => copy.length,
             None if size == 0 => {
-                self.copy = Some(Copy::empty(spool)?);
+                self.copy = Some(Copy::empty(LocalFile::new(spool)?));
                 self.touch(true);
                 return Ok(());
             }
@@ -505,8 +518,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = Url::parse("https://storage.example/").unwrap();
         let spool = Spool::new_in(directory.path(), directory.path(), &root).unwrap();
-        let path = StoragePath::parse("/f").unwrap();
-        (OpenFile::new(path, &spool).unwrap(), spool, directory)
+        let file = OpenFile::existing(StoragePath::parse("/f").unwrap(), None);
+        file.state().create(LocalFile::new(&spool).unwrap());
+        (file, spool, directory)
     }
 
     fn read(state: &State) -> Vec<u8> {
@@ -597,6 +611,36 @@ mod tests {
         assert_eq!(pending.expected, Expected::Version("\"1\"".into()));
         let content = std::fs::read(pending.file.path()).unwrap();
         assert_eq!(content, b"first and second");
+    }
+
+    /// An upload can be waiting for another one, while the file is closed, and opened again.
+    #[test]
+    fn what_begins_again_does_not_mix_up_what_was_before() {
+        let (file, spool, _directory) = new_file();
+        let mut state = file.state();
+        let rescued = |changes| Rescued {
+            changes,
+            copy: PathBuf::from("saved"),
+            note: None,
+        };
+        state.write(Position::End, b"old", &spool).unwrap();
+        let old = || state.pending().unwrap();
+        let (waiting, pending) = (old(), old());
+        state.is_uploaded(pending.changes, Some("\"1\""));
+        (state.put_off, state.rescued) = (7, vec![rescued(1)]);
+        state.renew(None);
+        assert!(!state.is_changed() && state.length().is_none());
+        assert_eq!((state.put_off, state.rescued.len()), (7, 1));
+        state.resize(0, &spool).unwrap();
+        state.write(Position::End, b"new", &spool).unwrap();
+        assert!(state.still_pending(waiting).is_none());
+        assert!(state.pending().is_some());
+
+        // It was given up, so what was saved is not deleted with the next upload.
+        state.let_go();
+        state.renew(None);
+        assert!(!state.is_changed() && !state.is_gone());
+        assert!(state.rescued.is_empty());
     }
 
     /// What is written down about the local copy of a file, and whether that is complete.

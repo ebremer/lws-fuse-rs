@@ -28,9 +28,9 @@ use tracing::{debug, error, info, warn};
 
 use super::files::{local, not_found};
 use super::journal::LocalFile;
-use super::open_file::{OpenFile, State};
+use super::open_file::OpenFile;
 use super::renames::Rename;
-use super::{OpenFiles, Vfs, media_type, recovery};
+use super::{Vfs, media_type, recovery};
 use crate::storage::{
     Beside, Described, Expected, Linked, New, Refused, Rules, Stored, Version, to_linkset,
 };
@@ -252,7 +252,8 @@ impl Vfs {
                 // There is nothing to copy. The first upload goes to the new path.
                 self.check_parent(to).await?;
                 from = open.state().path.clone();
-                self.follow(&from, to, |state| state.expected = expected_at(replace));
+                let mut files = self.files();
+                files.follow(&from, to, |state| state.expected = expected_at(replace));
                 return Ok(to.clone());
             }
             self.persist(rename, |_| self.store_changes(open)).await?;
@@ -299,7 +300,7 @@ impl Vfs {
         let expected = expected_at(replace);
         let stored = self.put_copy(rename, to, &original, &media_type, Some(&expected));
         let stored = stored.await?;
-        self.give_up(to);
+        self.files().let_go(to);
         let now = stored.path.clone();
         let copied = original.copied(from, stored, media_type);
         let beside = self.copy_beside_file(rename, replace, &copied).await;
@@ -376,7 +377,7 @@ impl Vfs {
         let mut files = self.files();
         for copy in copied {
             let etag = copy.stored.etag.as_deref();
-            follow(&mut files, &copy.from, &copy.stored.path, |state| {
+            files.follow(&copy.from, &copy.stored.path, |state| {
                 match copy.changes {
                     Some(changes) => state.is_uploaded(changes, etag),
                     None => state.is_now(copy.version.as_deref(), etag),
@@ -385,14 +386,13 @@ impl Vfs {
             });
         }
         // What is left are the files that are only here yet.
-        let left = files.keys().filter(|path| rename.from.contains(path));
-        for path in left.cloned().collect::<Vec<_>>() {
+        for (path, _) in files.at(&rename.from) {
             let place = path.split().and_then(|(directory, name)| {
                 let place = places.get(&directory)?;
                 place.child(name).ok()
             });
             if let Some(place) = place {
-                follow(&mut files, &path, &place, |_| {});
+                files.follow(&path, &place, |_| {});
             }
         }
         rename.is_at(now);
@@ -404,7 +404,8 @@ impl Vfs {
     /// Moves a directory, or copies it. What is in it is copied first, all of it, and only then deleted.
     async fn rename_directory(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
         let (from, to) = (&rename.from, &rename.to);
-        let open: Vec<_> = self.open_at(from).into_iter().map(|(_, o)| o).collect();
+        let open = self.files().at(from);
+        let open: Vec<_> = open.into_iter().map(|(_, open)| open).collect();
         let mut paused = Vec::new();
         for open in &open {
             paused.push(uploads_paused(Some(open)).await);
@@ -948,7 +949,8 @@ impl Vfs {
         // The server may give it another `ETag`. So it has to be known which local copies are of what is
         // there now.
         let mut current = HashMap::new();
-        for (path, open) in self.open_at(from) {
+        let open = self.files().at(from);
+        for (path, open) in open {
             let version = open.state().version().map(str::to_owned);
             if let Some(version) = version {
                 let found = self.storage.etag(&path).await.unwrap_or_default();
@@ -962,7 +964,8 @@ impl Vfs {
             return Ok(None);
         };
         debug!("The server has moved {from} to {now}");
-        for (path, _) in self.open_at(from) {
+        let paths = self.files().paths_at(from);
+        for path in paths {
             let Some(place) = path.moved(from, &now) else {
                 continue;
             };
@@ -974,7 +977,7 @@ impl Vfs {
                 }
                 None => None,
             };
-            self.follow(&path, &place, |state| {
+            self.files().follow(&path, &place, |state| {
                 state.is_now(was.as_deref(), etag.as_deref());
             });
         }
@@ -1059,25 +1062,11 @@ impl Vfs {
         Err(Error::new(ErrorKind::NotDirectory, message))
     }
 
-    /// Another file takes the place of the one at `path`. Those who have that open can go on using what
-    /// they changed, but it is never uploaded over the other one.
-    fn give_up(&self, path: &StoragePath) {
-        let replaced = self.files().remove(path);
-        if let Some(open) = replaced {
-            open.state().let_go();
-        }
-    }
-
-    /// Has those who have the file at `from` open go on with it at `to`. What else there is to note about
-    /// it is up to `note`.
-    fn follow(&self, from: &StoragePath, to: &StoragePath, note: impl FnOnce(&mut State)) {
-        follow(&mut self.files(), from, to, note);
-    }
-
     /// Sees to the files at `path`, after a rename, that nobody has open. If one has been uploaded, there
     /// is no need for the local copy. If it could not be uploaded before, it may be possible now.
     fn tidy_up(&self, path: &StoragePath) {
-        for (_, open) in self.open_at(path) {
+        let open = self.files().at(path);
+        for (_, open) in open {
             self.drop_unused(&open);
             let waiting = {
                 let state = open.state();
@@ -1099,33 +1088,6 @@ impl Vfs {
         self.renames.copied(path).await;
         let state = open.state();
         (!state.is_gone() && state.path != *path).then(|| state.path.clone())
-    }
-
-    /// The open files at `path`, or below it.
-    fn open_at(&self, path: &StoragePath) -> Vec<(StoragePath, Arc<OpenFile>)> {
-        let files = self.files();
-        let there = files.iter().filter(|(p, _)| path.contains(p));
-        there.map(|(p, open)| (p.clone(), open.clone())).collect()
-    }
-}
-
-/// See [`Vfs::follow`].
-fn follow(
-    files: &mut OpenFiles,
-    from: &StoragePath,
-    to: &StoragePath,
-    note: impl FnOnce(&mut State),
-) {
-    let Some(open) = files.remove(from) else {
-        return;
-    };
-    let mut state = open.state();
-    state.path = to.clone();
-    note(&mut state);
-    state.write_down();
-    drop(state);
-    if let Some(other) = files.insert(to.clone(), open) {
-        other.state().let_go();
     }
 }
 
