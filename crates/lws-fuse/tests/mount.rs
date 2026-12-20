@@ -290,7 +290,14 @@ async fn names_are_kept_if_the_server_creates_with_put() {
         std::fs::rename(&old, &new).unwrap();
         assert_eq!(std::fs::read_to_string(&new).unwrap(), name);
     }
-    std::fs::rename(path("My docs"), path("Others")).unwrap();
+    // Windows refuses to rename a folder while a file in it is open, which Windows Defender does with each new one
+    // for a moment. Explorer tries again, too.
+    let started = std::time::Instant::now();
+    while let Err(e) = std::fs::rename(path("My docs"), path("Others")) {
+        let busy = e.kind() == std::io::ErrorKind::PermissionDenied && cfg!(windows);
+        assert!(busy && started.elapsed().as_secs() < 2, "{e}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let names = std::fs::read_dir(path("Others")).unwrap();
     assert_eq!(names.count(), 4);
     let url = "/alice/Others/caf%C3%A9%20(1).txt";
