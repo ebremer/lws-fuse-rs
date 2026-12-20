@@ -99,6 +99,35 @@ impl Mounted {
         let directory = tempfile::tempdir().unwrap();
         let at = directory.path().join("mnt");
         std::fs::create_dir(directory.path().join("temp")).unwrap();
+        let (process, log, logging) = Self::run(url, options, &directory);
+        Self {
+            process,
+            log,
+            logging: Some(logging),
+            at,
+            directory,
+            #[cfg(unix)]
+            _turn: turn,
+        }
+    }
+
+    /// Kills the process, and starts another, which finds the files that this one has left.
+    pub fn killed_and_started_again(&mut self, url: &str) {
+        self.kill();
+        self.whole_log();
+        self.unmount();
+        let (process, log, logging) = Self::run(url, &[], &self.directory);
+        (self.process, self.log, self.logging) = (process, log, Some(logging));
+        self.logs("Mounted ");
+    }
+
+    /// Starts the program, with everything that it needs in `directory`.
+    fn run(
+        url: &str,
+        options: &[&OsStr],
+        directory: &TempDir,
+    ) -> (Child, Arc<Mutex<String>>, JoinHandle<()>) {
+        let at = directory.path().join("mnt");
         let mut command = lws_fuse();
         command.args(["mount", url]).arg(&at).args(options);
         for (variable, name) in HOME_AND_TEMPORARY.iter().zip(["home", "temp"]) {
@@ -120,15 +149,17 @@ impl Mounted {
                 *shared.lock().unwrap() += &(line + "\n");
             }
         });
-        Self {
-            process,
-            log,
-            logging: Some(logging),
-            at,
-            directory,
-            #[cfg(unix)]
-            _turn: turn,
-        }
+        (process, log, logging)
+    }
+
+    /// Unmounts what a process has left that was killed. On Windows that has happened by itself.
+    fn unmount(&self) {
+        #[cfg(unix)]
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z", "-q"])
+            .arg(&self.at)
+            .stderr(Stdio::null())
+            .status();
     }
 
     /// Waits until the process has logged this, and returns what it has logged so far.
@@ -151,6 +182,11 @@ impl Mounted {
         self.directory.path().join("home").join(name)
     }
 
+    /// The directory for temporary files that the process has.
+    pub fn spool(&self) -> PathBuf {
+        self.directory.path().join("temp")
+    }
+
     /// All that the process has logged, once it has ended.
     fn whole_log(&mut self) -> String {
         if let Some(logging) = self.logging.take() {
@@ -168,6 +204,7 @@ impl Mounted {
         let recovery = self.directory.path().join("home/.lws/recovery");
         let saved = std::fs::read_dir(recovery).into_iter().flatten();
         let saved = saved.map(|f| f.unwrap().path());
+        let saved = saved.filter(|f| f.is_file());
         let complete = saved.filter(|f| f.extension() != Some(OsStr::new("part")));
         let content = complete.map(|f| std::fs::read_to_string(f).unwrap());
         content.collect()
@@ -236,13 +273,7 @@ impl Drop for Mounted {
         let ended = self.process.try_wait();
         let _ = self.process.kill();
         let _ = self.process.wait();
-        // On Windows that unmounts it, too.
-        #[cfg(unix)]
-        let _ = Command::new("fusermount3")
-            .args(["-u", "-z", "-q"])
-            .arg(&self.at)
-            .stderr(Stdio::null())
-            .status();
+        self.unmount();
         if std::thread::panicking() {
             let log = self.whole_log();
             eprintln!("lws-fuse had ended before the test: {ended:?}. It logged:\n{log}");

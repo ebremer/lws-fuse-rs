@@ -5,7 +5,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lru::LruCache;
 use lws_client::Url;
@@ -23,9 +23,11 @@ const MAX_LISTINGS: usize = 1024;
 const MAX_PAGES: usize = 10_000;
 
 /// The members of a directory, by name.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Listing {
     members: BTreeMap<String, Member>,
+    /// There are others that have the same name as one of these, and so cannot be shown.
+    hides_some: bool,
 }
 
 impl Listing {
@@ -112,10 +114,80 @@ impl Tree {
         }
     }
 
-    /// Notes that the resource at `url` is now at `path`, instead of what was there.
-    pub(super) fn place(&self, path: &StoragePath, url: Url, container: bool) {
-        self.forget(path);
-        self.nodes().put(path.clone(), Node { url, container });
+    /// Notes that this program has put `member` at `path`, instead of what was there.
+    pub(super) fn put(&self, path: &StoragePath, member: Member) {
+        let node = Node {
+            url: member.url.clone(),
+            container: member.directory,
+        };
+        self.forget_below(path);
+        self.change_listing_of(path, |members| {
+            // Nobody else could be asked when a directory was last modified.
+            let is_known = !member.directory || member.modified.is_some();
+            is_known.then(|| members.insert(member.name.clone(), member))
+        });
+        self.nodes().put(path.clone(), node);
+    }
+
+    /// Notes that this program has deleted what was at `path`.
+    pub(super) fn remove(&self, path: &StoragePath) {
+        self.forget_below(path);
+        self.change_listing_of(path, |members| {
+            let name = path.split()?.1;
+            Some(members.remove(name))
+        });
+    }
+
+    /// Forgets `path` and everything below it, but not that its directory has it.
+    fn forget_below(&self, path: &StoragePath) {
+        let mut nodes = self.nodes();
+        let was = nodes.pop(path);
+        // There can be very many, and most of what is put somewhere or deleted is a file.
+        if was.is_none_or(|node| node.container) {
+            let below = nodes.iter().map(|(p, _)| p).filter(|p| path.contains(p));
+            for p in below.cloned().collect::<Vec<_>>() {
+                nodes.pop(&p);
+            }
+        }
+        drop(nodes);
+        let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        listings.retain(|p, _| !path.contains(p));
+    }
+
+    /// Makes a change that this program has made in the directory of `path` in its listing, too, so that it
+    /// need not be read again for that. It is forgotten if `change` returns `None`, and if it is just being
+    /// read, as it may be from before the change.
+    fn change_listing_of<T>(
+        &self,
+        path: &StoragePath,
+        change: impl FnOnce(&mut BTreeMap<String, Member>) -> Option<T>,
+    ) {
+        let Some((directory, _)) = path.split() else {
+            return;
+        };
+        let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = listings.get(&directory).cloned() else {
+            return;
+        };
+        let changed = slot.try_lock().ok().and_then(|mut latest| {
+            let listing = latest.as_mut()?.result.as_mut().ok()?;
+            let listing = Arc::make_mut(listing);
+            change(&mut listing.members).filter(|_| !listing.hides_some)
+        });
+        if changed.is_none() {
+            listings.remove(&directory);
+        }
+    }
+
+    /// Notes that this program has replaced the content of the file at `path`.
+    pub(super) fn replaced(&self, path: &StoragePath, size: u64, modified: Option<SystemTime>) {
+        self.change_listing_of(path, |members| {
+            let member = members.get_mut(path.split()?.1)?;
+            // Without the new date, the server is asked for both when somebody wants to know.
+            member.size = modified.map(|_| size);
+            member.modified = modified;
+            Some(())
+        });
     }
 }
 
@@ -193,6 +265,7 @@ impl Storage {
         };
         if listing.members.contains_key(&member.name) {
             tracing::debug!("{} has another {}: {}", directory, member.name, member.url);
+            listing.hides_some = true;
             return;
         }
         let node = Node {

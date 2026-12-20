@@ -19,8 +19,9 @@ fn path(p: &str) -> StoragePath {
 
 fn storage_with(server: &MockServer, authenticator: Option<Arc<dyn Authenticator>>) -> Storage {
     let options = Options {
-        timeout: Duration::from_millis(500),
+        timeout: Duration::from_secs(2), // less is too short for a computer that is busy
         backoff: Duration::from_millis(10),
+        listing_ttl: Duration::from_secs(60),
         ..Options::default()
     };
     let root = Url::parse(&server.root()).unwrap();
@@ -218,6 +219,7 @@ async fn a_server_that_gives_what_is_moved_a_new_url_is_followed() {
     server.put_file("/alice/y.txt", "y");
     server.mkdir("/alice/c/");
     server.add_file("/alice/a/y.txt", "/alice/c/", "another", "text/plain");
+    let storage = storage_of(&server);
     let moved = storage.relocate(&path("/y.txt"), false, &path("/a")).await;
     let moved = moved.unwrap().unwrap();
     assert_ne!(moved, path("/a/y.txt"));

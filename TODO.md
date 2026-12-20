@@ -445,8 +445,17 @@ Notepad, and a computer without WinFsp.*
 
 Known limits of the Java client, with its TODO's IDs. Not needed for the first release.
 
-- [ ] **Recover after a crash.** Its spool files don't say which file they belong to, so a killed process
+- [x] **Recover after a crash.** Its spool files don't say which file they belong to, so a killed process
   loses the link. Record path, `ETag` and media type beside each, and offer them at the next mount.
+  - *A journal in `.lws/recovery/.unsent` says what each local copy is: its path, what the server has to have, and
+    whether the program that wrote it had closed it. It is there and not beside the copies, since others can write
+    to the directory for temporary files. It is locked as long as its mount lasts.*
+  - *The next mount, of whatever, puts what is left in `.lws/recovery`. What was closed gets a note there, and the next
+    mount of the same URL uploads what has one, with the usual conditions. So it does with what could not be uploaded
+    before an orderly end.*
+  - *A file that was cleared before it was written has no `ETag`. Then the server's date has to be the same.*
+  - *After a restart of the computer nothing is uploaded by itself that had not been saved in `.lws/recovery`: it may
+    not have been on the disk yet.*
 - [x] **Clear-then-write saves upload twice** (P2-R18): a short delay after close merges them. *Done in
   P4-5, for empty files only, so that it delays nothing else.*
 - [x] **Keep the name that was asked for, if the server creates with `PUT`.** LWS defines creating as a `POST`, for
@@ -468,9 +477,11 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 - [ ] **Two members with the same name** (C-25) show as one.
 - [ ] **Copies lose the linkset's links** (C-24), and so do renamed files: send them with the creating
   `POST`.
-- [ ] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
-  whether the name is taken. `mv` of 1001 files took 38 s against the mock; a directory that is renamed here
-  is not listed again for each.
+- [x] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
+  whether the name is taken. *What is created, replaced, deleted or moved here is now changed in the listing that is
+  kept for 2 s, too, so that it need not be read again for that. With 1000 files
+  and the mock, on Linux `cp -r` takes 1.4 s instead of 5.3 s, and `mv` 2.1 s instead of 7.2 s. On Windows robocopy
+  takes 1.6 s instead of 7.1 s, and moving them 3.8 s instead of 9.0 s.*
 - [ ] **Remember the name that was asked for,** on servers that only create with `POST`. Programs look for a file
   under the name they gave it, and fail if the server has chosen another. The mount could answer to both for as long
   as it runs. But `.git` would then work today, and be `r-git` after the next mount. So a lasting place for the names

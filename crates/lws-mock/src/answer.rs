@@ -124,7 +124,7 @@ pub async fn answer(
         }
         _ => lock(state).serve(&request, body, address),
     };
-    tokio::time::sleep(settings.delay).await;
+    wait(settings.delay).await;
     if failure == Some(Failure::Disconnect) {
         return Err(io::Error::other("disconnected on purpose"));
     }
@@ -157,9 +157,17 @@ async fn received(mut body: Incoming, pause: Duration) -> io::Result<Bytes> {
         if let Ok(piece) = frame.map_err(io::Error::other)?.into_data() {
             received.extend_from_slice(&piece);
         }
-        tokio::time::sleep(pause).await;
+        wait(pause).await;
     }
     Ok(received.into())
+}
+
+/// Waits, but not at all for no time: on Windows that would take until the next tick of its clock, which can be
+/// 15 ms away.
+async fn wait(time: Duration) {
+    if !time.is_zero() {
+        tokio::time::sleep(time).await;
+    }
 }
 
 fn whole(body: Bytes) -> Body {
@@ -345,6 +353,7 @@ impl State {
         }
         if !self.settings.etag_on_writes {
             answer.headers.remove(ETAG);
+            answer.headers.remove(LAST_MODIFIED);
         }
         self.resources.insert(id.to_owned(), resource);
         self.created.push(id.to_owned());
@@ -381,7 +390,9 @@ impl State {
         self.stored.push(path.to_owned());
         let answer = Answer::status(204);
         if self.settings.etag_on_writes {
-            answer.header(ETAG, resource.etag())
+            let modified = httpdate::fmt_http_date(resource.modified);
+            let answer = answer.header(ETAG, resource.etag());
+            answer.header(LAST_MODIFIED, modified)
         } else {
             answer
         }

@@ -874,16 +874,16 @@ async fn what_the_server_does_not_move_is_copied() {
     server.put_file("/alice/a/x.txt", "x");
     server.put_file("/alice/b/z.txt", "old");
     server.put_file("/alice/d/y.txt", "y");
+    server.put_file("/alice/a/z.txt", "new");
     let vfs = Mounted::of(&server);
     for (from, to) in [
         ("/a/x.txt", "/b/y.txt"), // another name, too
         ("/b/y.txt", "/b/x.txt"), // only another name
         ("/d", "/b/d"),           // a directory
+        ("/a/z.txt", "/b/z.txt"), // in the place of another file
     ] {
         rename(&vfs, from, to).await.unwrap();
     }
-    server.put_file("/alice/a/z.txt", "new"); // in the place of another file
-    rename(&vfs, "/a/z.txt", "/b/z.txt").await.unwrap();
     assert_eq!(server.count_method("PATCH"), 0);
     let expected = ["/b/d/y.txt=y", "/b/x.txt=x", "/b/z.txt=new"];
     assert_eq!(everything(&vfs).await, expected);

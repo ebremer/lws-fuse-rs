@@ -487,6 +487,45 @@ async fn nothing_is_lost_if_the_last_uploads_are_cut_short() {
     }
 }
 
+/// By the user, or by the system because there is no memory left.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_lost_if_the_program_is_killed() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/doc.txt", "old");
+    let mut mounted = Mounted::new(&server.root(), &[]);
+    let mut unfinished = std::fs::File::create(mounted.path("unfinished.txt")).unwrap();
+    unfinished.write_all(b"beginning").unwrap();
+    server.fail_next(1, Failure::Stall);
+    let doc = mounted.path("doc.txt");
+    let closing = std::thread::spawn(move || std::fs::write(doc, "new"));
+    requested(&server, "PUT /alice/doc.txt").await;
+    let spool = || {
+        let temporary = std::fs::read_dir(mounted.spool()).unwrap();
+        temporary.count()
+    };
+    assert_eq!((mounted.saved().len(), spool()), (0, 1));
+
+    mounted.killed_and_started_again(&server.root());
+    let _ = closing.join();
+    drop(unfinished);
+    let started = Instant::now();
+    while server.text("/alice/doc.txt").as_deref() != Some("new") {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    mounted.has_saved(1).await; // the copy of the other one is deleted a moment later
+    assert_eq!(mounted.saved(), ["beginning"]);
+    let doc = std::fs::read_to_string(mounted.path("doc.txt")).unwrap();
+    assert_eq!(doc, "new");
+    let log = mounted.stop();
+    for expected in [
+        "/doc.txt was not uploaded the last time, so that is done now",
+        "still writing /unfinished.txt when lws-fuse ended",
+    ] {
+        assert!(log.contains(expected), "{log}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_cannot_be_mounted_is_explained() {
     #[cfg(unix)]

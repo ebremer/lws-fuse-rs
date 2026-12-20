@@ -39,9 +39,13 @@ Your changes are not lost:
   your home directory meanwhile, and deleted once the upload has succeeded.
 - **The server refuses it,** as you have no right to change it, or it is too large, or the storage is full. The same,
   but it is not tried again by itself: save the file again, or open and close it after half a minute. Unmounting
-  tries it once more, too.
+  tries it once more, and so does the next mount.
 - **Somebody else has changed the file since you opened it.** Then the server's version stays, and yours is only in
   `.lws/recovery`, with the time (in UTC) and the path in its name. Compare them, and save what you want to keep.
+
+What is still not uploaded when you unmount, or when lws-fuse is killed, is uploaded the next time you mount the
+same URL, if the server still has the version that you had changed. Otherwise it is in `.lws/recovery`. To have a
+file from there not uploaded, delete it before you mount the storage again.
 
 On Linux a program learns that saving has failed when it closes the file, though not every program looks: a shell
 does not for `echo … > file`. Windows has no way to tell it that, nor that a file could not be deleted. So look at
@@ -103,9 +107,14 @@ Press Ctrl-C, or end the program (`SIGTERM`; on Linux `fusermount3 -u` does it, 
 uploaded in `.lws/recovery`, then uploads it, and deletes the copies of what has arrived. A second Ctrl-C ends it
 at once.
 
-If it is killed, changes of files that were still open are lost, but for a nameless copy in the directory for
-temporary files (`lws-fuse-…`). On Linux the mount point then says "Transport endpoint is not connected" until
-you run `fusermount3 -u` on it.
+If it is killed, nothing is lost either. The next time you mount anything, it finds what was left:
+
+- What a program had finished is uploaded, as after a failure (see above).
+- What a program was still writing is put in `.lws/recovery`, as it may make no sense.
+- If the computer itself went down, all of it is put there, as not everything may have been on the disk. Look at it
+  before you use it.
+
+On Linux the mount point then says "Transport endpoint is not connected" until you run `fusermount3 -u` on it.
 
 ## When something does not work
 

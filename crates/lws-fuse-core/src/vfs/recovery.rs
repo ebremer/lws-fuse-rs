@@ -1,18 +1,24 @@
 //! Saving on this computer what the server did not take.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use fs4::FileExt;
 use lws_client::datetime::format_rfc3339;
+use serde_json::{Value, json};
+use tracing::{debug, warn};
 
+use super::journal::{DIRECTORY, Unsent};
 use crate::StoragePath;
 
 /// The most bytes of a path to use in the name of its copy, which can have 255 on most systems.
 const LONGEST: usize = 200;
 /// What the name of a copy ends with until it is complete.
 const INCOMPLETE: &str = ".part";
+/// What the name of a note about a copy ends with.
+const NOTE: &str = ".json";
 
 /// Copies the local file `content`, meant for `path` in the storage, to a new file in `directory`. Its
 /// name tells the time (in UTC) and the path. It only gets that once it is complete, so that a part of it
@@ -53,6 +59,151 @@ pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::
         return Err(e);
     }
     Ok(copy)
+}
+
+/// Has the next start of this program upload a copy in the recovery directory. Until this one ends it keeps
+/// the note locked, and cares for the copy itself.
+pub(super) struct Note {
+    path: PathBuf,
+    file: File,
+    /// The URL of the storage that the file belongs to.
+    root: String,
+    /// Other copies of the file, with fewer changes.
+    older: Vec<PathBuf>,
+    written: Unsent,
+}
+
+/// A copy that has a note, and what the note says.
+pub(super) struct Noted {
+    pub note: Note,
+    pub copy: PathBuf,
+}
+
+impl Note {
+    /// Writes the note about `copy`, which belongs to the storage at `root`.
+    pub fn write(copy: &Path, root: &str, unsent: &Unsent, older: &[PathBuf]) -> io::Result<Self> {
+        let path = Self::place(copy).ok_or(io::ErrorKind::InvalidInput)?;
+        private_files::create_dir_all(path.parent().unwrap_or(&path))?;
+        let file = private_files::create_new(&path)?;
+        // Who reads it before it is complete, or if this program ends now, finds nothing in it.
+        FileExt::lock(&file)?;
+        let mut note = Self {
+            path,
+            file,
+            root: root.to_owned(),
+            older: older.to_vec(),
+            written: unsent.clone(),
+        };
+        note.write_anew()?;
+        Ok(note)
+    }
+
+    fn write_anew(&mut self) -> io::Result<()> {
+        let names = self.older.iter().filter_map(|copy| copy.file_name());
+        let names: Vec<_> = names.map(|name| name.to_string_lossy()).collect();
+        let mut written = self.written.to_json();
+        written.insert("root".into(), self.root.as_str().into());
+        written.insert("older".into(), json!(names));
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let text = Value::Object(written).to_string();
+        self.file.write_all(text.as_bytes())?;
+        self.file.sync_all()
+    }
+
+    /// Notes what is true by now: the file can have been renamed, say.
+    pub fn update(&mut self, unsent: &Unsent) {
+        if self.written == *unsent {
+            return;
+        }
+        self.written = unsent.clone();
+        if let Err(e) = self.write_anew() {
+            warn!("Cannot change {}: {e}", self.path.display());
+        }
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub fn older(&self) -> &[PathBuf] {
+        &self.older
+    }
+
+    pub fn unsent(&self) -> &Unsent {
+        &self.written
+    }
+
+    fn place(copy: &Path) -> Option<PathBuf> {
+        let mut name = copy.file_name()?.to_owned();
+        name.push(NOTE);
+        Some(copy.parent()?.join(DIRECTORY).join(name))
+    }
+
+    /// Deletes it. The copy is not uploaded by itself any more.
+    pub fn delete(self) {
+        if let Err(e) = fs::remove_file(&self.path) {
+            debug!("Cannot delete {}: {e}", self.path.display());
+        }
+    }
+
+    /// Deletes the note about `copy`, if there is one that nobody else cares for.
+    pub fn delete_for(copy: &Path) {
+        let note = Self::place(copy).and_then(|path| Self::open(path).ok().flatten());
+        note.into_iter().for_each(Self::delete);
+    }
+
+    /// The note at `path`. `None` if another program cares for it.
+    fn open(path: PathBuf) -> io::Result<Option<Self>> {
+        let mut file = File::options().read(true).write(true).open(&path)?;
+        if FileExt::try_lock(&file).is_err() {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let text: Value = serde_json::from_str(&text)?;
+        let read = || {
+            let names = text["older"].as_array()?.iter();
+            let names = names.filter_map(|name| Path::new(name.as_str()?).file_name());
+            let recovery = path.parent()?.parent()?;
+            Some((
+                text["root"].as_str()?.to_owned(),
+                names.map(|name| recovery.join(name)).collect(),
+                Unsent::from_json(&text)?,
+            ))
+        };
+        let (root, older, written) = read().ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Some(Self {
+            path,
+            file,
+            root,
+            older,
+            written,
+        }))
+    }
+
+    /// All notes in the recovery directory that no other program cares for. Those about the oldest copies
+    /// come first.
+    pub fn all_in(recovery: &Path) -> Vec<Noted> {
+        let notes = fs::read_dir(recovery.join(DIRECTORY)).into_iter().flatten();
+        let names = notes.filter_map(|note| note.ok()?.file_name().into_string().ok());
+        let read = |name: String| {
+            let copy = recovery.join(name.strip_suffix(NOTE)?);
+            let path = recovery.join(DIRECTORY).join(&name);
+            let note = Self::open(path).unwrap_or_else(|e| {
+                debug!("Cannot read {name}: {e}");
+                None
+            })?;
+            let Ok(found) = fs::metadata(&copy) else {
+                note.delete(); // the user has seen to it
+                return None;
+            };
+            Some((found.modified().ok(), Noted { note, copy }))
+        };
+        let mut found: Vec<_> = names.filter_map(read).collect();
+        found.sort_by_key(|(saved, _)| *saved);
+        found.into_iter().map(|(_, noted)| noted).collect()
+    }
 }
 
 /// A path as a file name. Of a long one the end is kept, which tells more.

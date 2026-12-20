@@ -43,7 +43,8 @@ The first opens your browser to log in. The second uses a key of your own, which
 
 - **Files are uploaded when they are closed,** and as a whole. To change one byte of a large file sends all of it.
 - **Nothing is lost quietly.** If a file cannot be uploaded, or somebody else has changed it meanwhile, your version
-  is saved in `.lws/recovery` in your home directory, and the log says so.
+  is saved in `.lws/recovery` in your home directory, and the log says so. What could not be uploaded before the end,
+  even if lws-fuse was killed, is uploaded the next time.
 - **The server has the last word on names.** Some keep the one you give. Others can call a new file something else.
 - **A new name means a copy.** LWS cannot rename, so the file is copied and the original deleted. To another folder
   under the same name, the server can move it at once, if it offers that.

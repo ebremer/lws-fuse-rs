@@ -7,6 +7,7 @@ mod sign_in;
 use std::error::Error;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use clap::{Args, Parser, Subcommand};
 use lws_client::Url;
@@ -75,9 +76,13 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let root = storage.root().clone();
-    let kept = vfs::Options::default();
+    let kept = vfs::Options {
+        started: adapter::uptime().and_then(|uptime| SystemTime::now().checked_sub(uptime)),
+        ..vfs::Options::default()
+    };
     let recovery = kept.recovery.clone();
     let vfs = Vfs::new(storage, kept)?;
+    runtime.block_on(vfs.restore());
     let runs_on = runtime.handle().clone();
     let mounted = adapter::mount(vfs.clone(), runs_on, &options.mount_point)?;
     info!(

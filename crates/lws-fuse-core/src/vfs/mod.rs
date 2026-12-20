@@ -1,11 +1,13 @@
 //! A storage as a filesystem: what the adapters serve to the operating system.
 
 mod files;
+mod journal;
 mod media_type;
 mod open_file;
 mod read_ahead;
 mod recovery;
 mod renaming;
+mod restoring;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,11 +15,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{StreamExt, stream};
-use tempfile::TempDir;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::storage::{Attributes, Member, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
+use journal::Spool;
 use open_file::OpenFile;
 use read_ahead::Block;
 
@@ -68,6 +70,9 @@ pub struct Options {
     pub spool: PathBuf,
     /// Where to save changes that could not be uploaded.
     pub recovery: PathBuf,
+    /// When the computer was started, if that is known. What was not on the disk when it went down can be
+    /// broken, and is not uploaded by itself.
+    pub started: Option<SystemTime>,
     /// How long to wait for something to be written to a file that has been cleared or created, before
     /// it is uploaded empty.
     pub empty_delay: Duration,
@@ -83,6 +88,7 @@ impl Default for Options {
         Self {
             spool: std::env::temp_dir(),
             recovery: home.join(".lws").join("recovery"),
+            started: None,
             empty_delay: Duration::from_secs(2),
             retry_delay: Duration::from_secs(30),
         }
@@ -104,7 +110,7 @@ pub struct Vfs {
     /// uploads, so an upload must not wait for a rename.
     renaming: AsyncMutex<()>,
     /// The directory for the local copies.
-    spool: TempDir,
+    spool: Arc<Spool>,
     /// Itself, for what it does later.
     me: Weak<Self>,
 }
@@ -112,8 +118,7 @@ pub struct Vfs {
 impl Vfs {
     /// Mounts a storage. Its operations have to run on a tokio runtime.
     pub fn new(storage: Storage, options: Options) -> Result<Arc<Self>> {
-        let mut directory = tempfile::Builder::new();
-        let spool = directory.prefix("lws-fuse-").tempdir_in(&options.spool);
+        let spool = Spool::new_in(&options.spool, &options.recovery, storage.root());
         let spool = spool.map_err(|e| {
             let place = options.spool.display();
             Error::local(format!("cannot create a directory in {place}"), &e)

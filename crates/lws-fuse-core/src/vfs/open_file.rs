@@ -10,9 +10,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use tempfile::NamedTempFile;
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::journal::{Entry, LocalFile, Spool, Unsent};
+use super::recovery::Note;
 use crate::StoragePath;
 use crate::storage::{Attributes, Download, Expected};
 
@@ -51,13 +52,17 @@ pub(super) struct State {
     pub media_type: Option<String>,
     /// What the copy is based on.
     pub expected: Expected,
+    /// When that was last modified, if the server said.
+    replaces: Option<SystemTime>,
     /// How many changes were made here.
     changes: u64,
     /// How many of them have been uploaded.
     uploaded: u64,
+    /// The copy is as a program has left it, rather than as it was while one was still writing it.
+    complete: bool,
     /// It was deleted, or given up for what the server has. Those who have it open can go on using the
     /// copy, but it is not uploaded any more.
-    pub gone: bool,
+    gone: bool,
     /// The server ignores ranges, so the file is better read from a copy.
     pub whole: bool,
     /// The failed attempts to upload it since the last one that succeeded.
@@ -66,45 +71,64 @@ pub(super) struct State {
     kept: Option<(u64, Instant)>,
     /// How often an upload was put off. Only the last of them still counts.
     pub put_off: u64,
-    /// Where the changes were saved when they could not be uploaded, and how many they were.
-    pub rescued: Vec<(u64, PathBuf)>,
+    /// Where the changes were saved when they could not be uploaded.
+    pub rescued: Vec<Rescued>,
+}
+
+/// Changes that were saved in the recovery directory.
+pub(super) struct Rescued {
+    /// How many there were by then.
+    pub changes: u64,
+    pub copy: PathBuf,
+    /// Has the next start of this program upload them, if this one does not get to that.
+    pub note: Option<Note>,
 }
 
 /// A local copy.
 struct Copy {
     /// Shared with the upload under way, if there is one. It is not changed then: see
     /// [`writable`](Self::writable).
-    file: Arc<NamedTempFile>,
+    file: Arc<LocalFile>,
     length: u64,
 }
 
 /// Changes to upload, and the file as it was then.
 pub(super) struct Pending {
     pub path: StoragePath,
-    pub file: Arc<NamedTempFile>,
+    pub file: Arc<LocalFile>,
     pub media_type: Option<String>,
     pub expected: Expected,
+    replaces: Option<SystemTime>,
     /// How many there were. Those that come later are for the next upload.
     pub changes: u64,
+    /// It is as a program has left it.
+    pub complete: bool,
 }
 
-/// A new local file in the directory `spool`.
-pub(super) fn local_file(spool: &Path) -> io::Result<NamedTempFile> {
-    tempfile::Builder::new().prefix("lws-").tempfile_in(spool)
+impl Pending {
+    /// What there is to know to upload them later.
+    pub fn unsent(&self) -> Unsent {
+        Unsent {
+            path: self.path.clone(),
+            media_type: self.media_type.clone(),
+            expected: self.expected.clone(),
+            replaces: self.replaces,
+        }
+    }
 }
 
 impl Copy {
-    fn empty(spool: &Path) -> io::Result<Self> {
+    fn empty(spool: &Arc<Spool>) -> io::Result<Self> {
         Ok(Self {
-            file: Arc::new(local_file(spool)?),
+            file: Arc::new(LocalFile::new(spool)?),
             length: 0,
         })
     }
 
     /// The file to make a change in. While an upload reads the present one, that is a copy of it.
-    fn writable(&mut self, spool: &Path) -> io::Result<&File> {
-        if Arc::get_mut(&mut self.file).is_none() {
-            let copy = local_file(spool)?;
+    fn writable(&mut self, spool: &Arc<Spool>) -> io::Result<&File> {
+        if Arc::get_mut(&mut self.file).is_none_or(|file| !file.is_changeable()) {
+            let copy = LocalFile::new(spool)?;
             let mut original = self.file.as_file();
             original.seek(SeekFrom::Start(0))?;
             io::copy(&mut original, &mut copy.as_file())?;
@@ -126,8 +150,10 @@ impl OpenFile {
             modified,
             media_type,
             expected: Expected::Anything,
+            replaces: modified,
             changes: 0,
             uploaded: 0,
+            complete: false,
             gone: false,
             whole: false,
             failures: 0,
@@ -138,14 +164,36 @@ impl OpenFile {
     }
 
     /// A new, empty file, still to be uploaded.
-    pub fn new(path: StoragePath, spool: &Path) -> io::Result<Self> {
+    pub fn new(path: StoragePath, spool: &Arc<Spool>) -> io::Result<Self> {
         let file = Self::existing(path, None);
         let mut state = file.state();
         state.copy = Some(Copy::empty(spool)?);
         state.expected = Expected::Nothing;
-        state.touch();
+        state.touch(true);
         drop(state);
         Ok(file)
+    }
+
+    /// A file with changes that an earlier run of this program has not uploaded. The last of the `rescued`
+    /// copies has them.
+    pub fn restored(unsent: Unsent, rescued: Vec<Rescued>) -> io::Result<Self> {
+        let last = rescued.last().ok_or(io::ErrorKind::NotFound)?;
+        let file = LocalFile::at(&last.copy)?;
+        let (found, changes) = (file.as_file().metadata()?, last.changes);
+        let restored = Self::existing(unsent.path, None);
+        let mut state = restored.state();
+        state.copy = Some(Copy {
+            file: Arc::new(file),
+            length: found.len(),
+        });
+        state.modified = found.modified().ok();
+        state.media_type = unsent.media_type;
+        state.expected = unsent.expected;
+        state.replaces = unsent.replaces;
+        (state.changes, state.complete) = (changes, true);
+        state.rescued = rescued;
+        drop(state);
+        Ok(restored)
     }
 
     fn with(state: State) -> Self {
@@ -193,9 +241,62 @@ impl State {
         self.is_changed() && self.length() == Some(0)
     }
 
-    fn touch(&mut self) {
+    /// Notes a change. `elsewhere` if the local copy is another file since.
+    fn touch(&mut self, elsewhere: bool) {
+        let known = self.is_changed() && !self.complete && !self.is_saved();
         self.changes += 1;
         self.modified = Some(SystemTime::now());
+        self.complete = false;
+        if elsewhere || !known {
+            self.write_down();
+        }
+    }
+
+    /// Whether the last copy in the recovery directory has all changes.
+    fn is_saved(&self) -> bool {
+        let last = self.rescued.last();
+        last.is_some_and(|last| last.changes == self.changes)
+    }
+
+    /// Notes that a program has left the file as it is after `changes` changes, unless there are more by now.
+    pub fn is_complete(&mut self, changes: u64) {
+        if changes == self.changes && !self.complete {
+            self.complete = true;
+            self.write_down();
+        }
+    }
+
+    /// Writes down what there is to upload, for the next start of this program if this one is killed.
+    pub fn write_down(&mut self) {
+        let Some(pending) = self.pending() else {
+            if let Some(copy) = &self.copy {
+                copy.file.note(None);
+            }
+            return;
+        };
+        let unsent = pending.unsent();
+        // With a note there is another copy, which can have fewer changes, but belongs to the same file.
+        for rescued in &mut self.rescued {
+            if let Some(note) = &mut rescued.note {
+                note.update(&unsent);
+            }
+        }
+        pending.file.note(Some(Entry {
+            unsent,
+            complete: self.complete,
+            saved: self.rescued.iter().map(|r| r.copy.clone()).collect(),
+            is_saved: self.is_saved(),
+        }));
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.gone
+    }
+
+    /// Notes that the file was deleted, or given up for what the server has.
+    pub fn let_go(&mut self) {
+        self.gone = true;
+        self.write_down();
     }
 
     /// What there is to upload, if anything.
@@ -211,7 +312,9 @@ impl State {
             file: copy.file.clone(),
             media_type: self.media_type.clone(),
             expected: self.expected.clone(),
+            replaces: self.replaces,
             changes: self.changes,
+            complete: self.complete,
         })
     }
 
@@ -230,7 +333,20 @@ impl State {
     pub fn is_uploaded(&mut self, changes: u64, etag: Option<&str>) {
         self.uploaded = changes;
         self.expected = Expected::version(etag);
+        self.replaces = None;
         self.failures = 0;
+        self.write_down();
+    }
+
+    /// Takes the copies in the recovery directory that are not needed any more, as the server has all their
+    /// changes.
+    pub fn take_uploaded(&mut self) -> Vec<Rescued> {
+        let uploaded = self.uploaded;
+        let (done, left) = std::mem::take(&mut self.rescued)
+            .into_iter()
+            .partition(|rescued| rescued.changes <= uploaded);
+        self.rescued = left;
+        done
     }
 
     /// The `ETag` of the version that the local copy is based on, if it is known.
@@ -250,7 +366,7 @@ impl State {
     }
 
     /// Goes on with a `file` that holds what the server has, unless there is a copy by now.
-    pub fn load(&mut self, file: NamedTempFile, found: Download) {
+    pub fn load(&mut self, file: LocalFile, found: Download) {
         if self.copy.is_none() {
             self.copy = Some(Copy {
                 file: Arc::new(file),
@@ -259,6 +375,7 @@ impl State {
             self.expected = Expected::version(found.etag.as_deref());
             self.media_type = found.media_type.or(self.media_type.take());
             self.modified = found.modified.or(self.modified);
+            self.replaces = found.modified;
         }
     }
 
@@ -275,7 +392,12 @@ impl State {
     }
 
     /// Writes to the local copy, which there has to be. Returns how much was written.
-    pub fn write(&mut self, position: Position, data: &[u8], spool: &Path) -> io::Result<usize> {
+    pub fn write(
+        &mut self,
+        position: Position,
+        data: &[u8],
+        spool: &Arc<Spool>,
+    ) -> io::Result<usize> {
         let copy = self.copy.as_mut().ok_or(io::ErrorKind::NotFound)?;
         let length = copy.length;
         let (offset, data) = match position {
@@ -301,12 +423,12 @@ impl State {
 
     /// Cuts the local copy off at `size`, or fills it up with zeros. Without one, only clearing the
     /// file is possible, for which its content is not needed.
-    pub fn resize(&mut self, size: u64, spool: &Path) -> io::Result<()> {
+    pub fn resize(&mut self, size: u64, spool: &Arc<Spool>) -> io::Result<()> {
         match &self.copy {
             Some(copy) if copy.length == size => return Ok(()),
             None if size == 0 => {
                 self.copy = Some(Copy::empty(spool)?);
-                self.touch();
+                self.touch(true);
                 return Ok(());
             }
             _ => {}
@@ -316,16 +438,18 @@ impl State {
 
     fn change(
         &mut self,
-        spool: &Path,
+        spool: &Arc<Spool>,
         make: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         let copy = self.copy.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let before = Arc::as_ptr(&copy.file);
         let file = copy.writable(spool)?;
         let made = make(file);
         // Of a change that failed, a part can have been made.
         let length = file.metadata().map(|m| m.len());
         copy.length = length.unwrap_or(copy.length);
-        self.touch();
+        let elsewhere = Arc::as_ptr(&copy.file) != before;
+        self.touch(elsewhere);
         made
     }
 }
@@ -352,12 +476,16 @@ pub(super) fn are_equal(a: &Path, b: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lws_client::Url;
     use tempfile::TempDir;
 
-    fn new_file() -> (OpenFile, TempDir) {
-        let spool = tempfile::tempdir().unwrap();
+    /// A new file, the spool that its local copy is in, and the directory for both that and the journal.
+    fn new_file() -> (OpenFile, Arc<Spool>, TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Url::parse("https://storage.example/").unwrap();
+        let spool = Spool::new_in(directory.path(), directory.path(), &root).unwrap();
         let path = StoragePath::parse("/f").unwrap();
-        (OpenFile::new(path, spool.path()).unwrap(), spool)
+        (OpenFile::new(path, &spool).unwrap(), spool, directory)
     }
 
     fn read(state: &State) -> Vec<u8> {
@@ -366,9 +494,9 @@ mod tests {
 
     #[test]
     fn writing_beyond_the_end_fills_the_gap_with_zeros() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
-        let written = state.write(Position::At(5), b"abc", spool.path());
+        let written = state.write(Position::At(5), b"abc", &spool);
         assert_eq!(written.unwrap(), 3);
         assert_eq!(read(&state), b"\0\0\0\0\0abc");
         assert_eq!(state.length(), Some(8));
@@ -376,26 +504,22 @@ mod tests {
 
     #[test]
     fn growing_after_shrinking_does_not_bring_old_data_back() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
-        state
-            .write(Position::At(0), b"abcdef", spool.path())
-            .unwrap();
-        state.resize(2, spool.path()).unwrap();
-        state.resize(5, spool.path()).unwrap();
+        state.write(Position::At(0), b"abcdef", &spool).unwrap();
+        state.resize(2, &spool).unwrap();
+        state.resize(5, &spool).unwrap();
         assert_eq!(read(&state), b"ab\0\0\0");
-        state.resize(2, spool.path()).unwrap();
-        state.write(Position::At(4), b"Z", spool.path()).unwrap();
+        state.resize(2, &spool).unwrap();
+        state.write(Position::At(4), b"Z", &spool).unwrap();
         assert_eq!(read(&state), b"ab\0\0Z");
     }
 
     #[test]
     fn reads_end_with_the_file() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
-        state
-            .write(Position::At(0), b"hello", spool.path())
-            .unwrap();
+        state.write(Position::At(0), b"hello", &spool).unwrap();
         for (offset, length, expected) in [(1, 3, "ell"), (3, 100, "lo"), (5, 10, ""), (99, 1, "")]
         {
             let read = state.read(offset, length).unwrap().unwrap();
@@ -405,9 +529,9 @@ mod tests {
 
     #[test]
     fn a_write_goes_where_it_is_told_to() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
-        let mut write = |position, data: &[u8]| state.write(position, data, spool.path()).unwrap();
+        let mut write = |position, data: &[u8]| state.write(position, data, &spool).unwrap();
         assert_eq!(write(Position::End, b"hello"), 5);
         assert_eq!(write(Position::End, b" world"), 6);
         assert_eq!(write(Position::Within(9), b"LDXX"), 2, "only what fits");
@@ -418,19 +542,17 @@ mod tests {
 
     #[test]
     fn what_changes_nothing_is_no_change() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
         let changes = state.changes;
         state.is_uploaded(changes, Some("\"1\""));
         assert!(!state.is_changed());
-        state.resize(0, spool.path()).unwrap();
-        state.write(Position::At(7), b"", spool.path()).unwrap();
-        state
-            .write(Position::Within(0), b"x", spool.path())
-            .unwrap();
+        state.resize(0, &spool).unwrap();
+        state.write(Position::At(7), b"", &spool).unwrap();
+        state.write(Position::Within(0), b"x", &spool).unwrap();
         assert!(!state.is_changed());
         assert!(state.pending().is_none());
-        state.write(Position::End, b"x", spool.path()).unwrap();
+        state.write(Position::End, b"x", &spool).unwrap();
         assert!(state.is_changed());
     }
 
@@ -438,14 +560,12 @@ mod tests {
     /// that come meanwhile.
     #[test]
     fn a_change_during_an_upload_is_kept_for_the_next() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
-        state
-            .write(Position::At(0), b"first", spool.path())
-            .unwrap();
+        state.write(Position::At(0), b"first", &spool).unwrap();
         let pending = state.pending().unwrap();
         state
-            .write(Position::At(5), b" and second", spool.path())
+            .write(Position::At(5), b" and second", &spool)
             .unwrap();
         assert_eq!(std::fs::read(pending.file.path()).unwrap(), b"first");
         assert_eq!(read(&state), b"first and second");
@@ -458,19 +578,105 @@ mod tests {
         assert_eq!(content, b"first and second");
     }
 
+    /// What is written down about the local copy of a file, and whether that is complete.
+    fn written(spool: &Spool, state: &State) -> Option<(Unsent, bool)> {
+        let name = state.copy.as_ref()?.file.path().file_name()?.to_str()?;
+        let entries = spool.entries();
+        let (_, entry) = entries.into_iter().find(|(copy, _)| copy == name)?;
+        Some((entry.unsent, entry.complete))
+    }
+
+    #[test]
+    fn what_is_written_down_is_always_what_is_true() {
+        let (file, spool, _directory) = new_file();
+        let mut state = file.state();
+        let complete = |state: &State| written(&spool, state).map(|(_, complete)| complete);
+        assert_eq!(complete(&state), Some(false), "from the beginning");
+        state.write(Position::End, b"1", &spool).unwrap();
+        let changes = state.changes;
+        state.is_complete(changes);
+        assert_eq!(complete(&state), Some(true));
+        state.write(Position::End, b"2", &spool).unwrap();
+        assert_eq!(complete(&state), Some(false), "somebody goes on writing");
+        state.is_complete(changes);
+        assert_eq!(
+            complete(&state),
+            Some(false),
+            "that was about what was before"
+        );
+
+        // While that is uploaded, a change is made in another copy. Both are needed.
+        let pending = state.pending().unwrap();
+        state.write(Position::End, b"3", &spool).unwrap();
+        assert_eq!(complete(&state), Some(false));
+        assert_eq!(spool.entries().len(), 2);
+        state.is_uploaded(pending.changes, Some("\"1\""));
+        drop(pending);
+        let (unsent, _) = written(&spool, &state).unwrap();
+        assert_eq!(unsent.expected, Expected::Version("\"1\"".into()));
+        assert_eq!(spool.entries().len(), 1);
+
+        let changes = state.changes;
+        state.is_uploaded(changes, Some("\"2\""));
+        assert!(spool.entries().is_empty(), "the server has everything");
+        state.write(Position::End, b"4", &spool).unwrap();
+        assert_eq!(complete(&state), Some(false));
+        state.let_go();
+        assert!(spool.entries().is_empty(), "nobody wants it any more");
+    }
+
+    /// Only the date tells which version it was if the `ETag` is of no use.
+    #[test]
+    fn the_date_of_what_is_replaced_is_written_down() {
+        let (_, spool, _directory) = new_file();
+        let date = |days: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(days * 86_400);
+        let known = Attributes {
+            directory: false,
+            size: 1,
+            modified: Some(date(1)),
+            media_type: None,
+        };
+        let path = StoragePath::parse("/f").unwrap();
+        let cleared = OpenFile::existing(path.clone(), Some(known.clone()));
+        cleared.state().resize(0, &spool).unwrap();
+        let loaded = OpenFile::existing(path, Some(known));
+        let found = Download {
+            length: 0,
+            etag: Some("W/\"1\"".into()),
+            media_type: None,
+            modified: Some(date(2)),
+        };
+        let file = LocalFile::new(&spool).unwrap();
+        loaded.state().load(file, found);
+        loaded.state().write(Position::End, b"x", &spool).unwrap();
+        let replaced = |file: &OpenFile| {
+            let (unsent, _) = written(&spool, &file.state()).unwrap();
+            (unsent.expected, unsent.replaces)
+        };
+        assert_eq!(replaced(&cleared), (Expected::Anything, Some(date(1))));
+        assert_eq!(replaced(&loaded), (Expected::Anything, Some(date(2))));
+        // Of what was uploaded, the date is not known.
+        let mut state = loaded.state();
+        let changes = state.changes;
+        state.is_uploaded(changes, Some("W/\"2\""));
+        state.write(Position::End, b"y", &spool).unwrap();
+        drop(state);
+        assert_eq!(replaced(&loaded), (Expected::Anything, None));
+    }
+
     #[test]
     fn nothing_is_copied_for_an_upload_unless_there_is_a_change() {
-        let (file, spool) = new_file();
+        let (file, spool, _directory) = new_file();
         let mut state = file.state();
         let files = || std::fs::read_dir(spool.path()).unwrap().count();
-        state.write(Position::At(0), b"1", spool.path()).unwrap();
+        state.write(Position::At(0), b"1", &spool).unwrap();
         let pending = state.pending().unwrap();
         read(&state);
         assert_eq!(files(), 1);
-        state.write(Position::At(0), b"2", spool.path()).unwrap();
+        state.write(Position::At(0), b"2", &spool).unwrap();
         assert_eq!(files(), 2);
         drop(pending);
-        state.write(Position::At(0), b"3", spool.path()).unwrap();
+        state.write(Position::At(0), b"3", &spool).unwrap();
         assert_eq!(files(), 1);
         drop(state);
         drop(file);

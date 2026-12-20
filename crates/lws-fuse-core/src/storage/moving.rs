@@ -9,9 +9,9 @@ use lws_client::{Error as RequestError, JsonPatch, JsonPointer, Url};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use super::Storage;
 use super::request::Twice;
 use super::write::Expected;
+use super::{Member, Storage};
 use crate::path::name_of;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
@@ -72,19 +72,32 @@ impl Storage {
         };
         let wanted = to.child(name)?;
         let relocated = self.change_parent(path, to).await;
-        // After a failure too: if only the answer was lost, it has been moved.
-        self.tree.forget(path);
-        self.tree.forget(&wanted);
-        let Some(now) = relocated? else {
-            return Ok(None);
+        let now = match relocated {
+            Ok(Some(now)) if self.is_ours(&now) => now,
+            other => {
+                // If only the answer was lost, it has been moved.
+                self.tree.forget(path);
+                self.tree.forget(&wanted);
+                let Some(now) = other? else {
+                    return Ok(None);
+                };
+                warn!("The server has moved {path} out of the storage, to {now}");
+                return Ok(Some(wanted));
+            }
         };
-        if !self.is_ours(&now) {
-            warn!("The server has moved {path} out of the storage, to {now}");
-            return Ok(Some(wanted));
-        }
-        let chosen = name_of(&now).and_then(|name| to.child(&name).ok());
-        let chosen = chosen.unwrap_or(wanted);
-        self.tree.place(&chosen, now, directory);
+        let name = name_of(&now).unwrap_or_else(|| name.to_owned());
+        let chosen = to.child(&name).unwrap_or(wanted);
+        self.tree.remove(path);
+        let member = Member {
+            name,
+            url: now,
+            directory,
+            // The server is asked for these when somebody wants to know.
+            size: None,
+            modified: None,
+            media_type: None,
+        };
+        self.tree.put(&chosen, member);
         Ok(Some(chosen))
     }
 

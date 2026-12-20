@@ -22,6 +22,7 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 private-files.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
 winfsp_wrs.workspace = true
 winfsp_wrs_sys.workspace = true
 

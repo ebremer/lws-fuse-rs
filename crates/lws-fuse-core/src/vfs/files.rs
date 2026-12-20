@@ -12,9 +12,11 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info, warn};
 
-use super::open_file::{OpenFile, Pending, Position, are_equal, local_file};
+use super::journal::LocalFile;
+use super::open_file::{OpenFile, Pending, Position, Rescued, are_equal};
 use super::read_ahead::ReadAhead;
-use super::{Info, Vfs, media_type, recovery};
+use super::recovery::{self, Note};
+use super::{Info, Vfs, media_type};
 use crate::storage::{Expected, Stored};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
@@ -91,7 +93,7 @@ impl Vfs {
         if self.find(&path).await?.is_some() {
             return Err(exists());
         }
-        let open = OpenFile::new(path.clone(), self.spool.path());
+        let open = OpenFile::new(path.clone(), &self.spool);
         let open = Arc::new(open.map_err(|e| local(&path, &e))?);
         open.handles.fetch_add(1, Ordering::Relaxed);
         let mut files = self.files();
@@ -100,7 +102,7 @@ impl Vfs {
             if present.length().is_some() {
                 return Err(exists()); // created just now
             }
-            present.gone = true; // open here, but deleted on the server
+            present.let_go(); // open here, but deleted on the server
         }
         files.insert(path, open.clone());
         Ok(File::on(open, true))
@@ -190,7 +192,7 @@ impl Vfs {
     /// [`Position::Within`].
     pub async fn write(&self, file: &File, position: Position, data: &[u8]) -> Result<usize> {
         self.load(&file.open).await?;
-        if file.closed.load(Ordering::Relaxed) && !file.open.state().gone {
+        if file.closed.load(Ordering::Relaxed) && !file.open.state().is_gone() {
             // Windows may write what was changed in memory only now. Back on the table, it is uploaded
             // even if the handle is not closed again.
             let mut files = self.files();
@@ -199,7 +201,7 @@ impl Vfs {
         }
         file.changed.store(true, Ordering::Relaxed);
         let mut state = file.open.state();
-        let written = state.write(position, data, self.spool.path());
+        let written = state.write(position, data, &self.spool);
         written.map_err(|e| local(&state.path, &e))
     }
 
@@ -210,7 +212,7 @@ impl Vfs {
         }
         file.changed.store(true, Ordering::Relaxed);
         let mut state = file.open.state();
-        let resized = state.resize(size, self.spool.path());
+        let resized = state.resize(size, &self.spool);
         resized.map_err(|e| local(&state.path, &e))
     }
 
@@ -233,7 +235,7 @@ impl Vfs {
         }
         let mut path = on_server(open)?;
         loop {
-            let file = local_file(self.spool.path()).map_err(|e| local(&path, &e))?;
+            let file = LocalFile::new(&self.spool).map_err(|e| local(&path, &e))?;
             let found = self.storage.download(&path, file.path()).await?;
             let Some(found) = found else {
                 // To go on with an empty file instead would lose what was in it.
@@ -360,6 +362,7 @@ impl Vfs {
     }
 
     async fn store(&self, open: &Arc<OpenFile>, pending: Pending) -> Result<()> {
+        open.state().is_complete(pending.changes);
         let _uploading = open.uploading.lock().await;
         self.store_now(open, pending).await
     }
@@ -406,7 +409,7 @@ impl Vfs {
         if found.directory || found.size != length {
             return None;
         }
-        let theirs = local_file(self.spool.path()).ok()?;
+        let theirs = LocalFile::new(&self.spool).ok()?;
         let found = self.storage.download(&pending.path, theirs.path()).await;
         let etag = found.ok()??.etag;
         let same = tokio::task::spawn_blocking(move || are_equal(ours.path(), theirs.path()));
@@ -481,13 +484,14 @@ impl Vfs {
         let Ok((copy, _)) = self.rescue(open).await else {
             return self.keep(open, conflict).await; // better than losing them
         };
+        forget_notes(open);
         let copy = copy.display();
         error!("{conflict}, so your changes are not uploaded, but saved as {copy}");
         let path = open.state().path.clone();
         let mut files = self.files();
         if open.handles.load(Ordering::Relaxed) == 0 {
             remove(&mut files, open);
-            open.state().gone = true;
+            open.state().let_go();
         }
         drop(files);
         self.forget(&path);
@@ -495,17 +499,19 @@ impl Vfs {
 
     /// Deletes what was saved of changes that the server has by now.
     fn discard_saved(&self, open: &OpenFile) {
-        let (path, saved) = {
+        let (path, saved, whole) = {
             let mut state = open.state();
-            if state.is_changed() || state.gone {
+            if state.is_gone() {
                 return;
             }
-            (state.path.clone(), std::mem::take(&mut state.rescued))
+            let saved = state.take_uploaded();
+            (state.path.clone(), saved, !state.is_changed())
         };
-        if !saved.is_empty() {
+        if whole && !saved.is_empty() {
             info!("{path} has been uploaded after all");
         }
-        for (_, copy) in saved {
+        for Rescued { copy, note, .. } in saved {
+            note.into_iter().for_each(Note::delete);
             if let Err(e) = std::fs::remove_file(&copy) {
                 debug!("Cannot delete {}: {e}", copy.display());
             }
@@ -523,20 +529,76 @@ impl Vfs {
         };
         let (pending, last) = {
             let state = open.state();
-            (state.pending(), state.rescued.last().cloned())
+            let last = state.rescued.last().map(|r| (r.changes, r.copy.clone()));
+            (state.pending(), last)
         };
-        let changes = pending.as_ref().map(|pending| pending.changes);
-        if let Some((_, copy)) = last.filter(|(at, _)| changes.is_none_or(|c| c == *at)) {
-            return Ok((copy, false));
+        let Some(pending) = pending else {
+            let copy = last.map(|(_, copy)| (copy, false));
+            return copy.ok_or_else(|| failed(std::io::ErrorKind::NotFound.into()));
+        };
+        let last = last.filter(|(changes, _)| *changes == pending.changes);
+        let (copy, is_new) = match last {
+            Some((_, copy)) => (copy, false),
+            None => {
+                let (file, path, directory) = (
+                    pending.file.clone(),
+                    pending.path.clone(),
+                    directory.clone(),
+                );
+                let save = move || recovery::save(file.path(), &path, &directory);
+                let saved = tokio::task::spawn_blocking(save).await;
+                let copy = saved.unwrap_or_else(|e| Err(e.into())).map_err(failed)?;
+                let mut state = open.state();
+                state.rescued.push(Rescued {
+                    changes: pending.changes,
+                    copy: copy.clone(),
+                    note: None,
+                });
+                state.write_down();
+                (copy, true)
+            }
+        };
+        if pending.complete {
+            self.upload_next_time(open, &pending).await;
         }
-        let pending = pending.ok_or_else(|| failed(std::io::ErrorKind::NotFound.into()))?;
-        let directory = directory.clone();
-        let save = move || recovery::save(pending.file.path(), &pending.path, &directory);
-        let saved = tokio::task::spawn_blocking(save).await;
-        let copy = saved.unwrap_or_else(|e| Err(e.into())).map_err(failed)?;
+        Ok((copy, is_new))
+    }
+
+    /// Has the next start of this program upload what was just saved, if this one does not get to that.
+    async fn upload_next_time(&self, open: &OpenFile, pending: &Pending) {
+        let (copy, older) = {
+            let state = open.state();
+            let Some((last, older)) = state.rescued.split_last() else {
+                return;
+            };
+            if last.note.is_some() || last.changes != pending.changes {
+                return;
+            }
+            let older: Vec<_> = older.iter().map(|r| r.copy.clone()).collect();
+            (last.copy.clone(), older)
+        };
+        let (root, unsent, about) = (
+            self.storage.root().to_string(),
+            pending.unsent(),
+            copy.clone(),
+        );
+        let write = move || Note::write(&about, &root, &unsent, &older);
+        let written = tokio::task::spawn_blocking(write).await;
+        let note = match written.unwrap_or_else(|e| Err(e.into())) {
+            Ok(note) => note,
+            Err(e) => return warn!("{} is not uploaded by itself: {e}", copy.display()),
+        };
         let mut state = open.state();
-        state.rescued.push((pending.changes, copy.clone()));
-        Ok((copy, true))
+        // With the note of an earlier copy, the next start would upload that as well.
+        for rescued in &mut state.rescued {
+            rescued.note.take().into_iter().for_each(Note::delete);
+        }
+        let is_needed = state.is_changed();
+        match state.rescued.last_mut().filter(|last| last.copy == copy) {
+            Some(last) if is_needed => last.note = Some(note),
+            _ => note.delete(), // it has been uploaded since, or given up
+        }
+        state.write_down(); // it may have been renamed meanwhile
     }
 
     /// Uploads a file after `delay`, unless somebody is writing to it then, who will close it. This
@@ -547,10 +609,11 @@ impl Vfs {
             state.put_off += 1;
             state.put_off
         };
-        let (vfs, open) = (self.me.clone(), open.clone());
+        // As long as there is something to upload, it is on the table of open files.
+        let (vfs, open) = (self.me.clone(), Arc::downgrade(open));
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let Some(vfs) = vfs.upgrade() else {
+            let (Some(vfs), Some(open)) = (vfs.upgrade(), open.upgrade()) else {
                 return;
             };
             if open.state().put_off != put_off {
@@ -591,7 +654,7 @@ impl Vfs {
             result => result?,
         }
         remove(&mut self.files(), &open);
-        open.state().gone = true;
+        open.state().let_go();
         self.forget(&path);
         Ok(())
     }
@@ -608,9 +671,10 @@ impl Vfs {
         }
     }
 
-    /// Deletes the local copies, for a program that is about to end. Some may still be in use.
+    /// Deletes the local copies, for a program that is about to end. Some may still be in use. They stay if
+    /// there are changes in them that could not be saved in the recovery directory.
     pub fn discard_copies(&self) {
-        let _ = std::fs::remove_dir_all(self.spool.path());
+        self.spool.remove();
     }
 
     /// Uploads everything that is still to be uploaded. To be called once nothing uses the filesystem
@@ -621,6 +685,9 @@ impl Vfs {
             if !open.state().is_changed() {
                 return self.discard_saved(&open);
             }
+            // Nobody can change it any more.
+            let changes = open.state().pending().map(|pending| pending.changes);
+            open.state().is_complete(changes.unwrap_or_default());
             // Saved first of all, in case there is no time for the upload: a system that shuts down,
             // say, leaves a few seconds.
             let saved = self.rescue(&open).await;
@@ -629,10 +696,19 @@ impl Vfs {
                 (Ok(()), _) => (),
                 (Err(e), Ok((copy, _))) => {
                     let copy = copy.display();
-                    error!("Could not upload {path}: {e}. The changes are saved as {copy}");
+                    if is_conflict(&e) {
+                        forget_notes(&open);
+                        error!("Could not upload {path}: {e}. The changes are saved as {copy}");
+                    } else {
+                        error!(
+                            "Could not upload {path}: {e}. The changes are saved as {copy}, and \
+                             uploaded the next time you mount this"
+                        );
+                    }
                 }
-                (Err(e), Err(lost)) => {
-                    error!("Could not upload {path}: {e}. The changes are lost: {lost}");
+                (Err(e), Err(unsaved)) => {
+                    let spool = self.spool.path().display();
+                    error!("Could not upload {path}: {e}. The changes are in {spool}: {unsaved}");
                 }
             }
         });
@@ -654,6 +730,19 @@ fn remove(files: &mut super::OpenFiles, open: &Arc<OpenFile>) -> bool {
     there
 }
 
+/// Leaves it to the user what to do with the changes to a file that were saved.
+fn forget_notes(open: &OpenFile) {
+    for rescued in &mut open.state().rescued {
+        rescued.note.take().into_iter().for_each(Note::delete);
+    }
+}
+
+/// `1 file`, or `2 files`.
+pub(super) fn plural(number: usize, what: &str) -> String {
+    let s = if number == 1 { "" } else { "s" };
+    format!("{number} {what}{s}")
+}
+
 /// Whether the server has something else than an upload expected.
 fn is_conflict(error: &Error) -> bool {
     matches!(error.kind(), ErrorKind::Changed | ErrorKind::Exists)
@@ -662,7 +751,7 @@ fn is_conflict(error: &Error) -> bool {
 /// The path of an open file that there is no local copy of.
 fn on_server(open: &OpenFile) -> Result<StoragePath> {
     let state = open.state();
-    if state.gone {
+    if state.is_gone() {
         return Err(not_found(&state.path));
     }
     Ok(state.path.clone())

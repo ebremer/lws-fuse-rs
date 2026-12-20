@@ -699,6 +699,162 @@ async fn a_changed_file_is_listed_again() {
     assert_eq!(size().await, None);
 }
 
+// ---------------------------------------------------------------------- the listing
+
+/// A client that only reads a directory again after a minute, unless it has to.
+fn rarely_listing(server: &MockServer) -> Client {
+    let rarely = Options {
+        listing_ttl: Duration::from_secs(60),
+        ..options()
+    };
+    Client::with(server, None, rarely)
+}
+
+/// With many files in it, reading the directory again after each change would take ever longer.
+#[tokio::test]
+async fn a_directory_is_not_read_again_after_each_change() {
+    for (put_creates, stated) in [
+        (PutCreates::Nothing, true),
+        (PutCreates::WhatIsAskedFor, true),
+        (PutCreates::WhatIsAskedFor, false), // neither an `ETag` nor a date
+    ] {
+        let server = MockServer::start().await;
+        server.set(|s| (s.put_creates, s.etag_on_writes) = (put_creates, stated));
+        server.put_file("/alice/there.txt", "there since 2025");
+        let client = rarely_listing(&server);
+        let storage = &client.storage;
+        client.saved("/there.txt", "new", &Expected::Anything).await;
+        for i in 0..20 {
+            let p = format!("/f{i}.txt");
+            assert_eq!(storage.stat(&path(&p)).await.unwrap(), None);
+            let stored = client.saved(&p, "new", &Expected::Nothing).await;
+            if i % 2 == 0 {
+                client.saved(&p, "changed", &version(&stored)).await;
+            }
+            if i % 5 == 0 {
+                storage.delete(&path(&p), false).await.unwrap();
+            }
+        }
+        if stated {
+            storage.create_directory(&path("/d")).await.unwrap();
+            storage.create_directory(&path("/e")).await.unwrap();
+            storage.delete(&path("/e"), true).await.unwrap();
+        }
+        // All of this is known without asking again, and is what the server says, too.
+        let fresh = Client::of(&server);
+        let names = fresh.names("/").await;
+        assert_eq!(names.len(), 17 + usize::from(stated));
+        for name in names {
+            let p = path(&format!("/{name}"));
+            let known = storage.stat(&p).await.unwrap();
+            assert!(known.is_some(), "{name}");
+            assert_eq!(known, fresh.storage.stat(&p).await.unwrap(), "{name}");
+        }
+        for gone in ["/f0.txt", "/f5.txt", "/e"] {
+            assert_eq!(storage.stat(&path(gone)).await.unwrap(), None, "{gone}");
+        }
+        assert_eq!(server.count("GET /alice/"), 2, "one by each client");
+    }
+}
+
+/// LWS does not require a server to state it then.
+#[tokio::test]
+async fn the_date_of_something_new_is_asked_for_if_it_is_not_stated() {
+    let server = MockServer::start().await;
+    server.set(|s| s.etag_on_writes = false);
+    let client = rarely_listing(&server);
+    client.names("/").await;
+    client.storage.create_directory(&path("/d")).await.unwrap();
+    client.saved("/a.txt", "new", &Expected::Nothing).await;
+    let fresh = Client::of(&server);
+    for p in ["/d", "/a.txt"] {
+        let known = client.storage.stat(&path(p)).await.unwrap().unwrap();
+        assert!(known.modified.is_some(), "{p}");
+        assert_eq!(Some(known), fresh.storage.stat(&path(p)).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_shown_any_more_where_a_directory_was_moved_from() {
+    let server = MockServer::start().await;
+    server.set(|s| s.movable = vec!["Container"]);
+    server.put_file("/alice/a/sub/x.txt", "x");
+    server.mkdir("/alice/b/");
+    let client = rarely_listing(&server);
+    for directory in ["/", "/a", "/a/sub", "/b"] {
+        client.names(directory).await;
+    }
+    let storage = &client.storage;
+    let moved = storage.relocate(&path("/a"), true, &path("/b")).await;
+    assert_eq!(moved.unwrap(), Some(path("/b/a")));
+    for gone in ["/a", "/a/sub", "/a/sub/x.txt"] {
+        assert_eq!(storage.stat(&path(gone)).await.unwrap(), None, "{gone}");
+    }
+    let there = storage.stat(&path("/b/a/sub/x.txt")).await.unwrap();
+    assert_eq!(there.unwrap().size, 1);
+}
+
+/// It can tell how things were before the change.
+#[tokio::test]
+async fn a_listing_that_was_asked_for_before_a_change_is_not_kept() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a.txt", "a");
+    let client = Arc::new(rarely_listing(&server));
+    client.names("/").await;
+    server.set(|s| s.delay = Duration::from_millis(300));
+    let before = server.count("GET /alice/");
+    let slow = tokio::spawn({
+        let client = client.clone();
+        async move { client.names("/").await }
+    });
+    while server.count("GET /alice/") == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    server.set(|s| s.delay = Duration::ZERO);
+    let storage = &client.storage;
+    storage.delete(&path("/a.txt"), false).await.unwrap();
+    assert_eq!(slow.await.unwrap(), ["a.txt"]);
+    assert_eq!(storage.stat(&path("/a.txt")).await.unwrap(), None);
+}
+
+/// A directory of the mount has room for one of them.
+#[tokio::test]
+async fn another_member_with_the_name_of_one_that_was_deleted_shows() {
+    let server = MockServer::start().await;
+    server.add_file("/id/1/a.txt", ROOT, "first", "text/plain");
+    server.add_file("/id/2/a.txt", ROOT, "the second", "text/plain");
+    let client = rarely_listing(&server);
+    let size = async || {
+        let found = client.storage.stat(&path("/a.txt")).await;
+        found.unwrap().map(|a| a.size)
+    };
+    assert_eq!(size().await, Some(5));
+    let delete = async || client.storage.delete(&path("/a.txt"), false).await;
+    delete().await.unwrap();
+    assert_eq!(size().await, Some(10));
+    delete().await.unwrap();
+    assert_eq!(size().await, None);
+}
+
+/// A directory can take the place of a file, and the other way round.
+#[tokio::test]
+async fn what_was_in_a_directory_is_forgotten_with_it() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/a/x.txt", "x");
+    let client = rarely_listing(&server);
+    let storage = &client.storage;
+    client.names("/a").await;
+    storage.delete(&path("/a/x.txt"), false).await.unwrap();
+    storage.delete(&path("/a"), true).await.unwrap();
+    client.saved("/a", "a file", &Expected::Nothing).await;
+    assert_eq!(storage.stat(&path("/a/x.txt")).await.unwrap(), None);
+    storage.delete(&path("/a"), false).await.unwrap();
+    storage.create_directory(&path("/a")).await.unwrap();
+    client.saved("/a/x.txt", "longer", &Expected::Nothing).await;
+    let found = storage.stat(&path("/a/x.txt")).await.unwrap();
+    assert_eq!(found.unwrap().size, 6);
+}
+
 // ---------------------------------------------------------------------- deleting
 
 #[tokio::test]

@@ -7,9 +7,9 @@ mod fuse;
 mod winfsp;
 
 #[cfg(unix)]
-pub use fuse::{DEFAULT_MOUNT_POINT, NOTICE, mount};
+pub use fuse::{DEFAULT_MOUNT_POINT, NOTICE, mount, uptime};
 #[cfg(windows)]
-pub use winfsp::{DEFAULT_MOUNT_POINT, NOTICE, mount};
+pub use winfsp::{DEFAULT_MOUNT_POINT, NOTICE, mount, uptime};
 
 /// Logs a failed operation: as a warning if whoever uses the filesystem would want to know more, and
 /// quietly if the error they get says it all.

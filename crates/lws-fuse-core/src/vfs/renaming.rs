@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use tempfile::NamedTempFile;
 use tokio::sync::MutexGuard;
 use tracing::{debug, info, warn};
 
 use super::files::{local, not_found};
-use super::open_file::{OpenFile, State, local_file};
+use super::journal::LocalFile;
+use super::open_file::{OpenFile, State};
 use super::{Vfs, media_type};
 use crate::storage::{Expected, New, Stored};
 use crate::{Error, ErrorKind, Result, StoragePath};
@@ -29,7 +29,7 @@ const AT_ONCE: usize = 8;
 
 /// A file to copy, as it was when it was read.
 struct Original {
-    file: Arc<NamedTempFile>,
+    file: Arc<LocalFile>,
     media_type: Option<String>,
     /// The `ETag` that it had on the server.
     version: Option<String>,
@@ -140,7 +140,7 @@ impl Vfs {
         let _target = uploads_paused(target.as_ref()).await;
 
         let mut from = from.clone();
-        if let Some(open) = source.as_ref().filter(|open| !open.state().gone) {
+        if let Some(open) = source.as_ref().filter(|open| !open.state().is_gone()) {
             if self.is_only_here(open).await? {
                 // There is nothing to copy. The first upload goes to the new path.
                 self.check_parent(to).await?;
@@ -208,7 +208,7 @@ impl Vfs {
             paused.push(uploads_paused(Some(open)).await);
         }
         for open in &open {
-            let gone = open.state().gone;
+            let gone = open.state().is_gone();
             if !gone && !self.is_only_here(open).await? {
                 self.store_changes(open).await?;
             }
@@ -464,7 +464,7 @@ impl Vfs {
                 }
             }
         }
-        let file = local_file(self.spool.path()).map_err(|e| local(path, &e))?;
+        let file = LocalFile::new(&self.spool).map_err(|e| local(path, &e))?;
         let found = self.storage.download(path, file.path()).await?;
         Ok(found.map(|found| Original {
             file: Arc::new(file),
@@ -526,7 +526,7 @@ impl Vfs {
     fn give_up(&self, path: &StoragePath) {
         let replaced = self.files().remove(path);
         if let Some(open) = replaced {
-            open.state().gone = true;
+            open.state().let_go();
         }
     }
 
@@ -540,9 +540,10 @@ impl Vfs {
         let mut state = open.state();
         state.path = to.clone();
         note(&mut state);
+        state.write_down();
         drop(state);
         if let Some(other) = files.insert(to.clone(), open) {
-            other.state().gone = true;
+            other.state().let_go();
         }
     }
 
@@ -569,7 +570,7 @@ impl Vfs {
     ) -> Option<StoragePath> {
         let _renaming = self.renaming.lock().await;
         let state = open.state();
-        (!state.gone && state.path != *path).then(|| state.path.clone())
+        (!state.is_gone() && state.path != *path).then(|| state.path.clone())
     }
 
     /// The open files at `path`, or below it.

@@ -116,7 +116,8 @@ pub struct Settings {
     pub omit_location: bool,
     /// Put this origin in front of the `Location` of created resources.
     pub location_origin: Option<String>,
-    /// Send an `ETag` on answers to `POST` and `PUT`; LWS only requires one on `GET` and `HEAD`.
+    /// Send an `ETag` and the date on answers to `POST` and `PUT`; LWS only requires an `ETag` on `GET` and
+    /// `HEAD`.
     pub etag_on_writes: bool,
     /// Send links on the answer when something is created. LWS requires them after a `POST`.
     pub links_on_creation: bool,

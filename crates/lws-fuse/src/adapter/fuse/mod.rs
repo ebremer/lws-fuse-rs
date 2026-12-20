@@ -8,6 +8,7 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fuser::{BackgroundSession, Config, Errno, MountOption, Owner};
 use lws_fuse_core::ErrorKind;
@@ -20,6 +21,12 @@ pub const DEFAULT_MOUNT_POINT: &str = "/tmp/lws";
 
 /// What the licences of the system's driver want to have said.
 pub const NOTICE: &str = "";
+
+/// How long the computer has been running.
+pub fn uptime() -> Option<Duration> {
+    let uptime = fs::read_to_string("/proc/uptime").ok()?;
+    Duration::try_from_secs_f64(uptime.split(' ').next()?.parse().ok()?).ok()
+}
 
 /// A mounted filesystem.
 pub struct Mount {

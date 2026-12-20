@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 use super::Storage;
 use super::moving::status;
 use super::request::Twice;
-use super::write::{Expected, New, content, exists};
+use super::write::{Created, Expected, New, content, exists};
 use crate::path::conventional_url;
 use crate::{Error, Result, StoragePath};
 
@@ -60,8 +60,8 @@ impl Chances {
 
 /// What came of creating something with `PUT`.
 pub(super) enum Put {
-    /// It is at this URL now, with this `ETag` if the server said so.
-    Created(Url, Option<String>),
+    /// It is there now.
+    Created(Created),
     /// The server has answered with this status, and nothing was created.
     Refused(u16),
 }
@@ -139,7 +139,11 @@ impl Storage {
         };
         if let Some(place) = place {
             self.chances.are_proven();
-            return Ok(Put::Created(place, answer.etag));
+            return Ok(Put::Created(Created {
+                url: place,
+                modified: made.last_modified_time(),
+                etag: answer.etag,
+            }));
         }
         // Only if it is certain that this was not there before.
         if answer.status == 201 {

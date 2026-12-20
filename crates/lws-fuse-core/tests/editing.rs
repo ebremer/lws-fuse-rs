@@ -460,9 +460,13 @@ async fn a_saved_file_is_shown_as_the_server_has_it() {
     assert_eq!(vfs.size("/b.txt").await, None);
     vfs.save("/a.txt", "12345").await.unwrap();
     vfs.save_new("/b.txt", "123").await.unwrap();
-    server.put_file("/alice/b.txt", "1234");
     assert_eq!(vfs.size("/a.txt").await, Some(5));
-    assert_eq!(vfs.size("/b.txt").await, Some(4));
+    assert_eq!(vfs.size("/b.txt").await, Some(3));
+    let other = Mounted::of(&server);
+    for p in ["/a.txt", "/b.txt"] {
+        let (shown, there) = (vfs.stat(&path(p)).await, other.stat(&path(p)).await);
+        assert_eq!(shown.unwrap(), there.unwrap(), "{p}");
+    }
 }
 
 /// A slow answer may tell how things were before the change.

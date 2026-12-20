@@ -7,6 +7,7 @@ mod security;
 use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::{fmt, io};
 
 use lws_client::Url;
@@ -33,6 +34,13 @@ pub const NOTICE: &str = "Uses WinFsp - Windows File System Proxy, Copyright (C)
 /// How long Windows lets an operation take, in milliseconds, before it tells the program that it has
 /// failed. WinFsp accepts no more than this.
 const LONGEST_OPERATION: u32 = 10 * 60 * 1000;
+
+/// How long the computer has been running.
+pub fn uptime() -> Option<Duration> {
+    // SAFETY: the call has no parameters, and always succeeds.
+    let milliseconds = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    Some(Duration::from_millis(milliseconds))
+}
 
 /// A mounted filesystem.
 pub struct Mount(winfsp_wrs::FileSystem);

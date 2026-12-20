@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use bytes::BytesMut;
 use futures_util::stream;
@@ -15,10 +16,10 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tracing::{debug, warn};
 
-use super::Storage;
 use super::creating::Put;
 use super::moving::status;
 use super::request::Twice;
+use super::{Member, Storage};
 use crate::path::name_of;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
@@ -35,6 +36,9 @@ pub enum Expected {
     Nothing,
     /// The version with this `ETag`.
     Version(String),
+    /// The version that was last modified at this time, as far as the server's dates tell, which are whole
+    /// seconds. For one without a usable `ETag`.
+    Dated(SystemTime),
     /// Whatever it is, a missing file too.
     Anything,
 }
@@ -65,6 +69,13 @@ pub(crate) enum New<'a> {
         source: &'a Path,
         media_type: &'a str,
     },
+}
+
+/// Where the server has put something new, and what it says about that.
+pub(super) struct Created {
+    pub url: Url,
+    pub etag: Option<String>,
+    pub modified: Option<SystemTime>,
 }
 
 impl New<'_> {
@@ -102,6 +113,16 @@ impl Storage {
             };
             let replaced = match expected {
                 Expected::Anything => self.overwrite(path, &url, source, media_type).await,
+                Expected::Dated(at) => {
+                    let expected = self.version_of(path, &url, *at).await;
+                    match expected {
+                        Ok(expected) => {
+                            self.replace(path, &url, source, media_type, &expected)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 _ => self.replace(path, &url, source, media_type, expected).await,
             };
             match replaced {
@@ -117,6 +138,16 @@ impl Storage {
             return Err(Error::new(ErrorKind::Changed, message));
         }
         self.create(path, New::File { source, media_type }).await
+    }
+
+    /// The version of the resource at `url`, if it was last modified at the time `at`.
+    async fn version_of(&self, path: &StoragePath, url: &Url, at: SystemTime) -> Result<Expected> {
+        let found = self.head(url).await?;
+        if found.last_modified_time().map(seconds) == Some(seconds(at)) {
+            return Ok(Expected::version(found.etag.as_deref()));
+        }
+        let message = format!("{path} was changed on the server since it was read");
+        Err(Error::new(ErrorKind::Changed, message))
     }
 
     /// Replaces the content of the resource at `url`, whatever it is.
@@ -172,15 +203,19 @@ impl Storage {
             self.while_sending("PUT", url, &sent, request.send()).await
         };
         let replaced = self.with_retries(|| self.with_valid_token(put)).await;
-        // After a failure too: the file may have been replaced, by this or by someone else.
-        self.tree.forget_listing_of(path);
-        let replaced = replaced.map_err(|e| match e.kind() {
-            ErrorKind::Changed => e.meaning(
-                ErrorKind::Changed,
-                format!("{path} was changed on the server since it was read"),
-            ),
-            _ => e,
+        let replaced = replaced.map_err(|e| {
+            // The file may have been replaced all the same, by this or by someone else.
+            self.tree.forget_listing_of(path);
+            match e.kind() {
+                ErrorKind::Changed => e.meaning(
+                    ErrorKind::Changed,
+                    format!("{path} was changed on the server since it was read"),
+                ),
+                _ => e,
+            }
         })?;
+        let modified = replaced.metadata.last_modified_time();
+        self.tree.replaced(path, length_of(source).await, modified);
         Ok(Stored {
             path: path.clone(),
             etag: self.etag_after(url, replaced.etag).await,
@@ -210,7 +245,7 @@ impl Storage {
         let mut refused = None;
         if let Some(url) = self.url_to_put(container, name, new.is_directory()) {
             match self.put_new(path, container, &url, new).await? {
-                Put::Created(url, etag) => return Ok(self.settled(path, new, url, etag).await),
+                Put::Created(created) => return Ok(self.settled(path, new, created).await),
                 Put::Refused(status) => refused = Some(status),
             }
         }
@@ -241,8 +276,9 @@ impl Storage {
         };
         let post = || self.with_valid_token(post);
         let created = self.retrying(Twice::Harmful, post).await;
-        // After a failure too: if only the answer was lost, the resource exists now.
-        self.tree.forget(path);
+        if created.is_err() {
+            self.tree.forget(path); // if only the answer was lost, the resource exists now
+        }
         let created = match created {
             Ok(created) => Ok(created),
             // It was created, but the answer does not say where.
@@ -258,11 +294,14 @@ impl Storage {
                 });
             }
         };
-        let (url, etag) = match created {
-            Ok(created) if self.is_ours(&created.location) => {
-                (created.location, created.metadata.etag)
-            }
+        let created = match created {
+            Ok(created) if self.is_ours(&created.location) => Created {
+                modified: created.metadata.last_modified_time(),
+                url: created.location,
+                etag: created.metadata.etag,
+            },
             unknown => {
+                self.tree.forget(path);
                 // Not followed to another origin, where requests would take the credentials along.
                 let Some(member) = self.member(path).await.unwrap_or_default() else {
                     return match unknown {
@@ -276,26 +315,45 @@ impl Storage {
                         }
                     };
                 };
-                (member.url, None)
+                Created {
+                    url: member.url,
+                    etag: None,
+                    modified: member.modified,
+                }
             }
         };
-        Ok(self.settled(path, new, url, etag).await)
+        Ok(self.settled(path, new, created).await)
     }
 
-    /// Notes that what was to be created at `path` is now at `url`, which says what it is called.
-    async fn settled(
-        &self,
-        path: &StoragePath,
-        new: New<'_>,
-        url: Url,
-        etag: Option<String>,
-    ) -> Stored {
+    /// Notes where that is now which was to be created at `path`. Its URL says what it is called.
+    async fn settled(&self, path: &StoragePath, new: New<'_>, created: Created) -> Stored {
+        let Created {
+            url,
+            etag,
+            modified,
+        } = created;
         let chosen = name_of(&url).and_then(|name| path.split()?.0.child(&name).ok());
         let chosen = chosen.unwrap_or_else(|| path.clone());
         if chosen != *path {
             warn!("The server chose another name for {path}: {chosen}");
         }
-        self.tree.place(&chosen, url.clone(), new.is_directory());
+        let (size, media_type) = match new {
+            New::Directory => (None, None),
+            New::File { source, media_type } => {
+                let size = length_of(source).await;
+                (modified.map(|_| size), Some(media_type.to_owned()))
+            }
+        };
+        let name = chosen.split().map(|(_, name)| name.to_owned());
+        let member = Member {
+            name: name.unwrap_or_default(),
+            url: url.clone(),
+            directory: new.is_directory(),
+            size,
+            modified,
+            media_type,
+        };
+        self.tree.put(&chosen, member);
         Stored {
             path: chosen,
             etag: if new.is_directory() {
@@ -377,7 +435,7 @@ impl Storage {
             }
             result => result?,
         }
-        self.tree.forget(path);
+        self.tree.remove(path);
         Ok(())
     }
 
@@ -429,9 +487,21 @@ impl Storage {
     }
 }
 
+/// A time in whole seconds since 1970, as HTTP has them.
+fn seconds(time: SystemTime) -> u64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.unwrap_or_default().as_secs()
+}
+
 pub(super) fn exists(path: &StoragePath) -> Error {
     let message = format!("there is something at {path} already");
     Error::new(ErrorKind::Exists, message)
+}
+
+/// The size of a local file that has just been uploaded.
+async fn length_of(source: &Path) -> u64 {
+    let found = tokio::fs::metadata(source).await;
+    found.map(|found| found.len()).unwrap_or_default()
 }
 
 /// The content of the local file `source` as a request's body, and its length. Each piece sent is

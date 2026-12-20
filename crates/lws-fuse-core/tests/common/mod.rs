@@ -5,7 +5,7 @@
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use lws_client::Url;
 use lws_fuse_core::storage::{self, Storage};
@@ -44,19 +44,24 @@ impl Mounted {
 
     pub fn with(server: &MockServer, empty_delay: Duration, retry_delay: Duration) -> Self {
         let local = tempfile::tempdir().unwrap();
-        let spool = local.path().join("spool");
-        std::fs::create_dir(&spool).unwrap();
+        std::fs::create_dir(local.path().join("spool")).unwrap();
         let options = Options {
-            spool,
+            spool: local.path().join("spool"),
             recovery: local.path().join("recovery"),
+            started: Some(UNIX_EPOCH),
             empty_delay,
             retry_delay,
         };
+        Self::at(&server.root(), local, options)
+    }
+
+    /// The storage at `root`, mounted with these `options`, which can refer to the directory `local`.
+    pub fn at(root: &str, local: TempDir, options: Options) -> Self {
         let quick = storage::Options {
             backoff: Duration::from_millis(10),
             ..storage::Options::default()
         };
-        let root = Url::parse(&server.root()).unwrap();
+        let root = Url::parse(root).unwrap();
         let storage = Storage::at(root, None, quick).unwrap();
         Self {
             vfs: Vfs::new(storage, options).unwrap(),
@@ -115,7 +120,8 @@ impl Mounted {
         let Ok(saved) = std::fs::read_dir(self.local.path().join("recovery")) else {
             return Vec::new();
         };
-        let mut saved: Vec<PathBuf> = saved.map(|f| f.unwrap().path()).collect();
+        let saved = saved.map(|f| f.unwrap().path());
+        let mut saved: Vec<PathBuf> = saved.filter(|f| f.is_file()).collect();
         saved.sort_by_key(|f| std::fs::metadata(f).unwrap().modified().unwrap());
         let read = |f: &PathBuf| std::fs::read_to_string(f).unwrap();
         saved.iter().map(read).collect()
