@@ -258,6 +258,12 @@ impl Mounted {
         };
         let temporary = std::fs::read_dir(self.directory.path().join("temp"));
         assert_eq!(temporary.unwrap().count(), 0, "local copies are left");
+        let journals = std::fs::read_dir(self.home(".lws/recovery/.unsent"));
+        let journals = journals.into_iter().flatten().map(|f| f.unwrap().path());
+        let left: Vec<_> = journals
+            .filter(|f| f.extension() == Some(OsStr::new("journal")))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         (status.success(), self.whole_log())
     }
 

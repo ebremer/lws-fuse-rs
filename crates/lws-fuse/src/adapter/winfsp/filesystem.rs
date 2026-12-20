@@ -6,7 +6,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lws_fuse_core::vfs::{File, Info, Position, Vfs};
 use lws_fuse_core::{Result, StoragePath};
@@ -27,6 +27,8 @@ use crate::adapter::log_failure;
 /// volume without any.
 const VOLUME_SIZE: u64 = 1 << 52;
 const CLUSTER: u64 = 4096;
+/// How long Windows waits for a rename. Until it has an answer, nothing else is done on the drive.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// 1970 in the 100 ns since 1601 in which Windows counts.
 const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
@@ -59,9 +61,10 @@ impl Open {
         }
     }
 
-    fn path(&self) -> StoragePath {
+    /// Where it is shown.
+    fn path(&self, vfs: &Vfs) -> StoragePath {
         match self {
-            Self::File(file) => file.path(),
+            Self::File(file) => vfs.path_of(file),
             Self::Directory { path, .. } => lock(path).clone(),
         }
     }
@@ -133,7 +136,7 @@ impl FileSystem {
     }
 
     fn info(&self, open: &Open) -> Result<FileInfo, NTSTATUS> {
-        let path = open.path();
+        let path = open.path(&self.vfs);
         match open {
             Open::File(file) => {
                 let info = self.run("look at", &path, self.vfs.info(file))?;
@@ -308,7 +311,7 @@ impl FileSystemInterface for FileSystem {
         guarded("overwrite a file", || {
             let open = context.open()?;
             let cleared = self.vfs.resize(open.file()?, 0);
-            self.run("overwrite", &open.path(), cleared)?;
+            self.run("overwrite", &open.path(&self.vfs), cleared)?;
             self.info(open)
         })
     }
@@ -320,7 +323,7 @@ impl FileSystemInterface for FileSystem {
         let _ = guarded("close a file", || {
             let open = context.open()?;
             if flags.is(CleanupFlags::DELETE) {
-                let path = open.path();
+                let path = open.path(&self.vfs);
                 let deleted = self.runtime.block_on(async {
                     match open {
                         Open::File(_) => self.vfs.remove_file(&path).await,
@@ -354,7 +357,7 @@ impl FileSystemInterface for FileSystem {
         guarded("read a file", || {
             let open = context.open()?;
             let read = self.vfs.read(open.file()?, offset, buffer.len());
-            let data = self.run("read", &open.path(), read)?;
+            let data = self.run("read", &open.path(&self.vfs), read)?;
             if data.is_empty() && !buffer.is_empty() {
                 return Err(STATUS_END_OF_FILE);
             }
@@ -378,7 +381,7 @@ impl FileSystemInterface for FileSystem {
                 WriteMode::WriteToEOF => Position::End,
             };
             let write = Vfs::write(&self.vfs, open.file()?, position, data);
-            let written = self.run("write to", &open.path(), write)?;
+            let written = self.run("write to", &open.path(&self.vfs), write)?;
             Ok((written, self.info(open)?))
         })
     }
@@ -394,7 +397,7 @@ impl FileSystemInterface for FileSystem {
                 return Ok(FileInfo::default());
             };
             if let Open::File(file) = open {
-                self.run("flush", &open.path(), self.vfs.sync(file))?;
+                self.run("flush", &open.path(&self.vfs), self.vfs.sync(file))?;
             }
             self.info(open)
         })
@@ -433,7 +436,7 @@ impl FileSystemInterface for FileSystem {
             // off.
             if !is_allocation || size < self.info(open)?.file_size() {
                 let resized = self.vfs.resize(open.file()?, size);
-                self.run("resize", &open.path(), resized)?;
+                self.run("resize", &open.path(&self.vfs), resized)?;
             }
             self.info(open)
         })
@@ -444,7 +447,7 @@ impl FileSystemInterface for FileSystem {
     fn can_delete(&self, context: Context, _path: &U16CStr) -> Result<(), NTSTATUS> {
         guarded("delete a file", || {
             let open = context.open()?;
-            let path = open.path();
+            let path = open.path(&self.vfs);
             match open {
                 Open::Directory { .. } if path.is_root() => Err(STATUS_ACCESS_DENIED),
                 Open::Directory { .. } => self.run("delete", &path, self.vfs.check_empty(&path)),
@@ -462,9 +465,9 @@ impl FileSystemInterface for FileSystem {
         replace: bool,
     ) -> Result<(), NTSTATUS> {
         guarded("rename a file", || {
-            let from = context.open()?.path();
+            let from = context.open()?.path(&self.vfs);
             let to = storage_path(new_path)?;
-            let renamed = self.vfs.rename(&from, &to, replace);
+            let renamed = self.vfs.rename_within(PATIENCE, &from, &to, replace);
             let now = self.run("rename", &from, renamed)?;
             self.moved(&from, &now);
             Ok(())
@@ -485,7 +488,7 @@ impl FileSystemInterface for FileSystem {
             };
             // Windows reads a directory in several calls, each going on after the entry `marker`.
             if marker.is_none() {
-                let fresh = Arc::new(self.entries(&open.path())?);
+                let fresh = Arc::new(self.entries(&open.path(&self.vfs))?);
                 *lock(entries) = fresh;
             }
             let entries = lock(entries).clone();
@@ -505,7 +508,10 @@ impl FileSystemInterface for FileSystem {
     fn get_dir_info_by_name(&self, context: Context, name: &U16CStr) -> Result<FileInfo, NTSTATUS> {
         guarded("look for a file", || {
             let name = name.to_string().map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-            let path = context.open()?.path().child(&names::from_windows(&name));
+            let path = context
+                .open()?
+                .path(&self.vfs)
+                .child(&names::from_windows(&name));
             self.stat("look for", &path.map_err(|_| STATUS_OBJECT_NAME_INVALID)?)
         })
     }
@@ -514,7 +520,6 @@ impl FileSystemInterface for FileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn times_count_from_1601() {

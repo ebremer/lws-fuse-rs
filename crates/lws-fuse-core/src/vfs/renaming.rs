@@ -4,6 +4,8 @@
 //! another name. So for another name a file is copied, and the original deleted once the copy is there;
 //! a directory likewise, with everything in it. Whatever fails on the way, the content is at one of the
 //! two places at least.
+//!
+//! That takes time, and for some systems too much: see [`Vfs::rename_within`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,13 +13,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use tokio::sync::MutexGuard;
-use tracing::{debug, info, warn};
+use tokio::sync::{MutexGuard, oneshot};
+use tokio::task::JoinError;
+use tokio::time::timeout;
+use tracing::{debug, error, info, warn};
 
 use super::files::{local, not_found};
 use super::journal::LocalFile;
 use super::open_file::{OpenFile, State};
-use super::{Vfs, media_type};
+use super::renames::Rename;
+use super::{OpenFiles, Vfs, media_type};
 use crate::storage::{Expected, New, Stored};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
@@ -26,6 +31,8 @@ use crate::{Error, ErrorKind, Result, StoragePath};
 const MOST_ENTRIES: usize = 1000;
 /// How many files to copy, or to delete, at once.
 const AT_ONCE: usize = 8;
+/// The longest wait before another attempt at something that has failed for now.
+const LAST_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 
 /// A file to copy, as it was when it was read.
 struct Original {
@@ -76,8 +83,61 @@ impl Vfs {
         to: &StoragePath,
         replace: bool,
     ) -> Result<StoragePath> {
-        let _renaming = self.renaming.lock().await;
-        let renamed = self.rename_now(from, to, replace).await;
+        let rename = self.renames.begin(from, to).await;
+        self.rename_in_turn(&rename, replace).await
+    }
+
+    /// The same, but the result is `to` if it takes longer than `patience`. Then it goes on, and the
+    /// filesystem looks as if it were done: what is shown at `to` is the original as long as that is being
+    /// copied. For a system that does nothing else on the drive until it has an answer.
+    ///
+    /// What fails after that is only logged, and shows as the old name that is there again. If it fails for
+    /// now, as without a connection, it is tried again.
+    pub async fn rename_within(
+        &self,
+        patience: Duration,
+        from: &StoragePath,
+        to: &StoragePath,
+        replace: bool,
+    ) -> Result<StoragePath> {
+        let Some(vfs) = self.me.upgrade() else {
+            return self.rename(from, to, replace).await;
+        };
+        let (begun, beginning) = oneshot::channel();
+        let (source, target) = (from.clone(), to.clone());
+        let mut renaming = tokio::spawn(async move {
+            let rename = vfs.renames.begin(&source, &target).await;
+            let _ = begun.send(Arc::clone(&rename));
+            let renamed = vfs.rename_in_turn(&rename, replace).await;
+            let is_shown = rename.is_shown();
+            drop(rename);
+            match &renamed {
+                Err(e) if is_shown => error!(
+                    "{source} could not be renamed to {target} after all, so it has its old name again: {e}"
+                ),
+                Ok(now) if is_shown => info!("{source} is {now} now on the server, too"),
+                _ => {}
+            }
+            renamed
+        });
+        let broken = |e: JoinError| Error::new(ErrorKind::Io, format!("cannot rename {from}: {e}"));
+        if let Ok(rename) = beginning.await {
+            if let Ok(renamed) = timeout(patience, &mut renaming).await {
+                return renamed.map_err(broken)?;
+            }
+            if rename.show() {
+                info!(
+                    "{from} is being copied to be renamed to {to}, which goes on in the background"
+                );
+                return Ok(to.clone());
+            }
+        }
+        renaming.await.map_err(broken)?
+    }
+
+    async fn rename_in_turn(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
+        let (from, to) = (&rename.from, &rename.to);
+        let renamed = self.rename_now(rename, replace).await;
         self.forget(from);
         self.forget(to);
         if let Ok(now) = &renamed {
@@ -90,13 +150,9 @@ impl Vfs {
         renamed
     }
 
-    async fn rename_now(
-        &self,
-        from: &StoragePath,
-        to: &StoragePath,
-        replace: bool,
-    ) -> Result<StoragePath> {
-        let directory = self.stat(from).await?.directory;
+    async fn rename_now(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
+        let (from, to) = (&rename.from, &rename.to);
+        let directory = self.look_at(from).await?.directory;
         if from == to {
             return Ok(to.clone());
         }
@@ -113,24 +169,46 @@ impl Vfs {
             Some(_) if !replace => return refuse(ErrorKind::Exists, "there is something already"),
             Some(target) => match (directory, target.directory) {
                 (false, false) => {}
-                (true, true) => self.check_empty(to).await?,
+                (true, true) => self.check_empty_now(to).await?,
                 (false, true) => return refuse(ErrorKind::IsDirectory, "that is a directory"),
                 (true, false) => return refuse(ErrorKind::NotDirectory, "that is a file"),
             },
         }
         if directory {
-            self.rename_directory(from, to, target.is_some()).await
+            self.rename_directory(rename, target.is_some()).await
         } else {
-            self.rename_file(from, to, target.is_some()).await
+            self.rename_file(rename, target.is_some()).await
         }
     }
 
-    async fn rename_file(
-        &self,
-        from: &StoragePath,
-        to: &StoragePath,
-        replace: bool,
-    ) -> Result<StoragePath> {
+    /// Takes a step of a rename, again and again if it fails for now, once nobody waits for the rename any
+    /// more. The step is told whether an earlier attempt may have succeeded.
+    async fn persist<T, S, A>(&self, rename: &Rename, mut step: S) -> Result<T>
+    where
+        S: FnMut(bool) -> A,
+        A: Future<Output = Result<T>>,
+    {
+        let mut delay = self.options.retry_delay.min(LAST_RETRY_DELAY);
+        let mut uncertain = false;
+        loop {
+            let failure = match step(uncertain).await {
+                Err(e) if matches!(e.kind(), ErrorKind::Io | ErrorKind::Busy) => e,
+                result => return result,
+            };
+            let mut ending = self.ending.subscribe();
+            if !rename.is_shown() || *ending.borrow() {
+                return Err(failure);
+            }
+            let (from, to) = (&rename.from, &rename.to);
+            warn!("{from} cannot be renamed to {to} yet; trying again in {delay:?}: {failure}");
+            let _ = timeout(delay, ending.wait_for(|ending| *ending)).await;
+            delay = (delay * 2).min(LAST_RETRY_DELAY);
+            uncertain = true;
+        }
+    }
+
+    async fn rename_file(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
+        let (from, to) = (&rename.from, &rename.to);
         let (source, target) = {
             let files = self.files();
             (files.get(from).cloned(), files.get(to).cloned())
@@ -141,49 +219,52 @@ impl Vfs {
 
         let mut from = from.clone();
         if let Some(open) = source.as_ref().filter(|open| !open.state().is_gone()) {
-            if self.is_only_here(open).await? {
+            if self.persist(rename, |_| self.is_only_here(open)).await? {
                 // There is nothing to copy. The first upload goes to the new path.
                 self.check_parent(to).await?;
                 from = open.state().path.clone();
                 self.follow(&from, to, |state| state.expected = expected_at(replace));
                 return Ok(to.clone());
             }
-            self.store_changes(open).await?;
+            self.persist(rename, |_| self.store_changes(open)).await?;
             from = open.state().path.clone();
             if from == *to {
                 return Ok(from); // the server has just chosen that name for it
             }
+            rename.is_from(&from);
         }
         if !replace {
             if let Some(now) = self.relocate(&from, false, to).await? {
                 return Ok(now);
             }
         }
-        self.copy_and_delete(&from, to, replace).await
+        self.copy_and_delete(rename, &from, replace).await
     }
 
     async fn copy_and_delete(
         &self,
+        rename: &Rename,
         from: &StoragePath,
-        to: &StoragePath,
         replace: bool,
     ) -> Result<StoragePath> {
-        let original = self.original(from).await?;
-        let original = original.ok_or_else(|| not_found(from))?;
+        let to = &rename.to;
+        let original = self.persist(rename, |_| self.original(from));
+        let original = original.await?.ok_or_else(|| not_found(from))?;
         let replaced = if replace {
-            let replaced = self.storage.stat(to).await?;
-            replaced.and_then(|found| found.media_type)
+            let replaced = self.persist(rename, |_| self.storage.stat(to));
+            replaced.await?.and_then(|found| found.media_type)
         } else {
             None
         };
         let media_type = media_type_after(from, to, original.media_type.as_deref(), replaced);
-        let (file, expected) = (original.file.path(), expected_at(replace));
-        let stored = self.storage.upload(to, file, &media_type, &expected);
+        let expected = expected_at(replace);
+        let stored = self.put_copy(rename, to, &original, &media_type, Some(&expected));
         let stored = stored.await?;
         self.give_up(to);
         let now = stored.path.clone();
         let copied = original.copied(from, stored, media_type);
-        if let Err(e) = self.delete_original(&copied).await {
+        rename.is_deleting(true);
+        if let Err(e) = self.delete_original(rename, &copied).await {
             // What was at `to` before cannot be brought back, though.
             if !replace && self.is_kept(from, &e).await {
                 self.delete_again(from, &[Item::file(&now)], &e).await;
@@ -192,16 +273,82 @@ impl Vfs {
             }
             return Err(e);
         }
+        self.go_on_with_copy(rename, &now, &[copied], &Places::new());
         Ok(now)
     }
 
-    /// Moves a directory, or copies it. What is in it is copied first, all of it, and only then deleted.
-    async fn rename_directory(
+    /// Uploads a copy of the `original` to `to`, where the server has to have what is `expected`. Without that
+    /// it is in a directory that was created for the purpose, where nothing can have its name.
+    async fn put_copy(
         &self,
-        from: &StoragePath,
+        rename: &Rename,
         to: &StoragePath,
-        replace: bool,
-    ) -> Result<StoragePath> {
+        original: &Original,
+        media_type: &str,
+        expected: Option<&Expected>,
+    ) -> Result<Stored> {
+        self.persist(rename, |uncertain| async move {
+            let source = original.file.path();
+            let stored = match expected {
+                None if !uncertain => {
+                    let new = New::File { source, media_type };
+                    self.storage.create(to, new).await
+                }
+                _ => {
+                    let expected = expected.unwrap_or(&Expected::Nothing);
+                    self.storage.upload(to, source, media_type, expected).await
+                }
+            };
+            match stored {
+                Err(e) if uncertain && e.kind() == ErrorKind::Exists => {
+                    self.unless_stored(to, &original.file, e).await
+                }
+                stored => stored,
+            }
+        })
+        .await
+    }
+
+    /// Goes on with the copy instead of the original, of which the first piece has been deleted. Those who have
+    /// something of it open do so, too, and everything is at `now`.
+    fn go_on_with_copy(
+        &self,
+        rename: &Rename,
+        now: &StoragePath,
+        copied: &[Copied],
+        places: &Places,
+    ) {
+        let mut files = self.files();
+        for copy in copied {
+            let etag = copy.stored.etag.as_deref();
+            follow(&mut files, &copy.from, &copy.stored.path, |state| {
+                match copy.changes {
+                    Some(changes) => state.is_uploaded(changes, etag),
+                    None => state.is_now(copy.version.as_deref(), etag),
+                }
+                state.media_type = Some(copy.media_type.clone());
+            });
+        }
+        // What is left are the files that are only here yet.
+        let left = files.keys().filter(|path| rename.from.contains(path));
+        for path in left.cloned().collect::<Vec<_>>() {
+            let place = path.split().and_then(|(directory, name)| {
+                let place = places.get(&directory)?;
+                place.child(name).ok()
+            });
+            if let Some(place) = place {
+                follow(&mut files, &path, &place, |_| {});
+            }
+        }
+        rename.is_at(now);
+        drop(files);
+        self.forget(&rename.from);
+        self.forget(now);
+    }
+
+    /// Moves a directory, or copies it. What is in it is copied first, all of it, and only then deleted.
+    async fn rename_directory(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
+        let (from, to) = (&rename.from, &rename.to);
         let open: Vec<_> = self.open_at(from).into_iter().map(|(_, o)| o).collect();
         let mut paused = Vec::new();
         for open in &open {
@@ -209,8 +356,8 @@ impl Vfs {
         }
         for open in &open {
             let gone = open.state().is_gone();
-            if !gone && !self.is_only_here(open).await? {
-                self.store_changes(open).await?;
+            if !gone && !self.persist(rename, |_| self.is_only_here(open)).await? {
+                self.persist(rename, |_| self.store_changes(open)).await?;
             }
         }
         if !replace {
@@ -219,9 +366,10 @@ impl Vfs {
             }
         }
 
-        let inside = self.everything_in(from).await?;
+        let inside = self.persist(rename, |_| self.everything_in(from));
+        let inside = inside.await?;
         let mut created = Vec::new();
-        let copied = self.copy_tree(from, to, replace, &inside, &mut created);
+        let copied = self.copy_tree(rename, replace, &inside, &mut created);
         let (copied, places) = match copied.await {
             Ok(copied) => copied,
             Err(e) => {
@@ -230,35 +378,50 @@ impl Vfs {
             }
         };
         let now = place_of(&places, from, to);
-        self.delete_tree(from, &now, &inside, &copied, &created)
+        let directories = inside.iter().filter(|item| item.directory);
+        let directories: Vec<_> = directories.map(|item| &item.path).collect();
+        self.delete_tree(rename, &now, directories, &copied, &created, &places)
             .await?;
-        // What is left are the files that are only here yet.
-        for (path, _) in self.open_at(from) {
-            let place = path.split().and_then(|(directory, name)| {
-                let place = places.get(&directory)?;
-                place.child(name).ok()
-            });
-            if let Some(place) = place {
-                self.follow(&path, &place, |_| {});
-            }
-        }
         Ok(now)
     }
 
-    /// Copies the directory `from` with everything `inside`. What that creates is added to `created`.
+    /// Creates a directory for a rename. If it is in one that was created for that, nothing can have its name.
+    async fn put_directory(
+        &self,
+        rename: &Rename,
+        path: &StoragePath,
+        inside: bool,
+    ) -> Result<StoragePath> {
+        self.persist(rename, |uncertain| async move {
+            let created = if inside && !uncertain {
+                let created = self.storage.create(path, New::Directory).await;
+                created.map(|stored| stored.path)
+            } else {
+                self.storage.create_directory(path).await
+            };
+            match created {
+                // By the attempt before, as nobody else knows of it.
+                Err(e) if uncertain && e.kind() == ErrorKind::Exists => Ok(path.clone()),
+                created => created,
+            }
+        })
+        .await
+    }
+
+    /// Copies a directory with everything `inside`. What that creates is added to `created`.
     async fn copy_tree(
         &self,
-        from: &StoragePath,
-        to: &StoragePath,
+        rename: &Rename,
         replace: bool,
         inside: &[Item],
         created: &mut Vec<Item>,
     ) -> Result<(Vec<Copied>, Places)> {
+        let (from, to) = (&rename.from, &rename.to);
         let mut places = Places::new();
         if replace {
             places.insert(from.clone(), to.clone());
         } else {
-            let place = self.storage.create_directory(to).await?;
+            let place = self.put_directory(rename, to, false).await?;
             created.push(Item::directory(&place));
             places.insert(from.clone(), place);
         }
@@ -266,7 +429,7 @@ impl Vfs {
         let (directories, files): (Vec<_>, Vec<_>) = inside.iter().partition(|i| i.directory);
         for item in directories {
             let place = new_place(&places, &item.path)?;
-            let place = self.storage.create(&place, New::Directory).await?.path;
+            let place = self.put_directory(rename, &place, true).await?;
             created.push(Item::directory(&place));
             places.insert(item.path.clone(), place);
         }
@@ -281,7 +444,7 @@ impl Vfs {
                     return Ok(None);
                 }
                 let copied = match place {
-                    Ok(place) => self.copy_into(&item.path, &place).await,
+                    Ok(place) => self.copy_into(rename, &item.path, &place).await,
                     Err(e) => Err(e),
                 };
                 copied.inspect_err(|_| failed.store(true, Ordering::Relaxed))
@@ -302,16 +465,19 @@ impl Vfs {
     }
 
     /// Copies a file into a directory that was created for the purpose.
-    async fn copy_into(&self, from: &StoragePath, to: &StoragePath) -> Result<Option<Copied>> {
-        let Some(original) = self.original(from).await? else {
+    async fn copy_into(
+        &self,
+        rename: &Rename,
+        from: &StoragePath,
+        to: &StoragePath,
+    ) -> Result<Option<Copied>> {
+        let original = self.persist(rename, |_| self.original(from));
+        let Some(original) = original.await? else {
             return Ok(None);
         };
         let media_type = media_type_after(from, to, original.media_type.as_deref(), None);
-        let new = New::File {
-            source: original.file.path(),
-            media_type: &media_type,
-        };
-        let stored = self.storage.create(to, new).await?;
+        let stored = self.put_copy(rename, to, &original, &media_type, None);
+        let stored = stored.await?;
         Ok(Some(original.copied(from, stored, media_type)))
     }
 
@@ -322,24 +488,23 @@ impl Vfs {
     /// If nothing at all can be deleted, what was `created` is, so that everything is as it was.
     async fn delete_tree(
         &self,
-        from: &StoragePath,
+        rename: &Rename,
         now: &StoragePath,
-        inside: &[Item],
+        inside: Vec<&StoragePath>,
         copied: &[Copied],
         created: &[Item],
+        places: &Places,
     ) -> Result<()> {
+        let from = &rename.from;
         // The innermost is the last.
-        let directories = inside.iter().filter(|item| item.directory);
-        let mut directories: Vec<_> = [from]
-            .into_iter()
-            .chain(directories.map(|i| &i.path))
-            .collect();
+        let mut directories: Vec<_> = [from].into_iter().chain(inside).collect();
         // One thing alone first. If that is refused, all of the original is still there.
+        rename.is_deleting(true);
         let (first, deleted) = match copied.first() {
-            Some(first) => (&first.from, self.delete_original(first).await),
+            Some(first) => (&first.from, self.delete_original(rename, first).await),
             None => {
                 let first = directories.pop().unwrap_or(from);
-                (first, self.storage.delete(first, true).await)
+                (first, self.delete_directory(rename, first).await)
             }
         };
         if let Err(e) = deleted {
@@ -350,29 +515,26 @@ impl Vfs {
             }
             return Err(e);
         }
+        self.go_on_with_copy(rename, now, copied, places);
         let files = copied.iter().skip(1);
-        let files = several(files.map(|copy| self.delete_original(copy)).collect()).await;
-        let mut result: Result<()> = files.into_iter().collect();
+        let files = files.map(|copy| self.delete_original(rename, copy));
+        let mut result: Result<()> = several(files.collect()).await.into_iter().collect();
         while let (Ok(()), Some(directory)) = (&result, directories.pop()) {
-            result = self.storage.delete(directory, true).await;
+            result = self.delete_directory(rename, directory).await;
         }
         result.inspect_err(|e| left_behind(from, now, e))
     }
 
-    /// Deletes a file of which there is a copy, if it is still the version that was copied. Those who
-    /// have it open go on with the copy.
-    async fn delete_original(&self, copied: &Copied) -> Result<()> {
+    async fn delete_directory(&self, rename: &Rename, path: &StoragePath) -> Result<()> {
+        self.persist(rename, |_| self.storage.delete(path, true))
+            .await
+    }
+
+    /// Deletes a file of which there is a copy, if it is still the version that was copied.
+    async fn delete_original(&self, rename: &Rename, copied: &Copied) -> Result<()> {
         let version = Expected::version(copied.version.as_deref());
-        self.storage.delete_version(&copied.from, &version).await?;
-        let etag = copied.stored.etag.as_deref();
-        self.follow(&copied.from, &copied.stored.path, |state| {
-            match copied.changes {
-                Some(changes) => state.is_uploaded(changes, etag),
-                None => state.is_now(copied.version.as_deref(), etag),
-            }
-            state.media_type = Some(copied.media_type.clone());
-        });
-        Ok(())
+        let delete = |_| self.storage.delete_version(&copied.from, &version);
+        self.persist(rename, delete).await
     }
 
     /// Whether what is at `path` is certainly still there, after the `error` of an attempt to delete it.
@@ -514,7 +676,7 @@ impl Vfs {
     async fn check_parent(&self, path: &StoragePath) -> Result<()> {
         let parent = path.split().map(|(parent, _)| parent);
         let parent = parent.unwrap_or_else(StoragePath::root);
-        if self.stat(&parent).await?.directory {
+        if self.look_at(&parent).await?.directory {
             return Ok(());
         }
         let message = format!("{parent} is not a directory");
@@ -533,18 +695,7 @@ impl Vfs {
     /// Has those who have the file at `from` open go on with it at `to`. What else there is to note about
     /// it is up to `note`.
     fn follow(&self, from: &StoragePath, to: &StoragePath, note: impl FnOnce(&mut State)) {
-        let mut files = self.files();
-        let Some(open) = files.remove(from) else {
-            return;
-        };
-        let mut state = open.state();
-        state.path = to.clone();
-        note(&mut state);
-        state.write_down();
-        drop(state);
-        if let Some(other) = files.insert(to.clone(), open) {
-            other.state().let_go();
-        }
+        follow(&mut self.files(), from, to, note);
     }
 
     /// Sees to the files at `path`, after a rename, that nobody has open. If one has been uploaded, there
@@ -562,13 +713,14 @@ impl Vfs {
         }
     }
 
-    /// Where an open file is now, if it is not at `path` any more. A rename under way is waited for.
+    /// Where an open file is now, if it is not at `path` any more. A rename of it that is under way is waited
+    /// for.
     pub(super) async fn renamed_since(
         &self,
         open: &OpenFile,
         path: &StoragePath,
     ) -> Option<StoragePath> {
-        let _renaming = self.renaming.lock().await;
+        self.renames.copied(path).await;
         let state = open.state();
         (!state.is_gone() && state.path != *path).then(|| state.path.clone())
     }
@@ -578,6 +730,26 @@ impl Vfs {
         let files = self.files();
         let there = files.iter().filter(|(p, _)| path.contains(p));
         there.map(|(p, open)| (p.clone(), open.clone())).collect()
+    }
+}
+
+/// See [`Vfs::follow`].
+fn follow(
+    files: &mut OpenFiles,
+    from: &StoragePath,
+    to: &StoragePath,
+    note: impl FnOnce(&mut State),
+) {
+    let Some(open) = files.remove(from) else {
+        return;
+    };
+    let mut state = open.state();
+    state.path = to.clone();
+    note(&mut state);
+    state.write_down();
+    drop(state);
+    if let Some(other) = files.insert(to.clone(), open) {
+        other.state().let_go();
     }
 }
 

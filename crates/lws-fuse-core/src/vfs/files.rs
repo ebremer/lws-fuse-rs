@@ -67,17 +67,23 @@ impl File {
         true
     }
 
-    /// Where the file is now. The server can give a new file another name than it was created with.
+    /// Where the file is on the server. It can give a new file another name than it was created with.
     pub fn path(&self) -> StoragePath {
         self.open.state().path.clone()
     }
 }
 
 impl Vfs {
+    /// Where an open file is shown: where it is, or where it is just being moved to.
+    pub fn path_of(&self, file: &File) -> StoragePath {
+        self.renames.shown_at(&file.path())
+    }
+
     /// Opens the file at `path`.
     pub fn open(&self, path: StoragePath) -> File {
+        let mut files = self.files(); // so that what is renamed does not get there meanwhile
+        let path = self.renames.place_of(&path).unwrap_or(path);
         let known = self.recent().attributes(&path).flatten();
-        let mut files = self.files();
         let open = files.entry(path.clone());
         let open = open.or_insert_with(|| Arc::new(OpenFile::existing(path, known)));
         open.handles.fetch_add(1, Ordering::Relaxed);
@@ -89,6 +95,21 @@ impl Vfs {
     /// # Errors
     /// [`ErrorKind::Exists`] if there is something at `path`.
     pub async fn create(&self, path: StoragePath) -> Result<File> {
+        let shown = path;
+        loop {
+            if !self.renames.is_inside(&shown) {
+                // To a directory that is being copied, a file can be added. But this would be in the way.
+                self.renames.shown_ended(&shown).await;
+            }
+            let path = self.renames.place_of(&shown).unwrap_or(shown.clone());
+            if let Some(created) = self.create_at(&shown, path).await? {
+                return Ok(created);
+            }
+        }
+    }
+
+    /// Creates a file at `path` on the server, unless something else is `shown` there by then.
+    async fn create_at(&self, shown: &StoragePath, path: StoragePath) -> Result<Option<File>> {
         let exists = || Error::new(ErrorKind::Exists, format!("{path} exists"));
         if self.find(&path).await?.is_some() {
             return Err(exists());
@@ -97,6 +118,9 @@ impl Vfs {
         let open = Arc::new(open.map_err(|e| local(&path, &e))?);
         open.handles.fetch_add(1, Ordering::Relaxed);
         let mut files = self.files();
+        if self.renames.place_of(shown).as_ref() != Some(&path) {
+            return Ok(None);
+        }
         if let Some(present) = files.get(&path) {
             let mut present = present.state();
             if present.length().is_some() {
@@ -105,7 +129,7 @@ impl Vfs {
             present.let_go(); // open here, but deleted on the server
         }
         files.insert(path, open.clone());
-        Ok(File::on(open, true))
+        Ok(Some(File::on(open, true)))
     }
 
     /// What is known about an open file.
@@ -115,7 +139,7 @@ impl Vfs {
         }
         let mut path = on_server(&file.open)?;
         loop {
-            match self.stat(&path).await {
+            match self.look_at(&path).await {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     path = self.renamed_since(&file.open, &path).await.ok_or(e)?;
                 }
@@ -317,6 +341,15 @@ impl Vfs {
             self.upload_later(open, self.options.empty_delay);
             return Ok(());
         }
+        let copying = self.renames.copying(&file.path());
+        if copying.is_some_and(|rename| rename.is_shown()) {
+            // That can take long, and the program has been told that it is done.
+            if let Some(pending) = pending {
+                open.state().is_complete(pending.changes);
+            }
+            self.upload_later(open, Duration::ZERO);
+            return Ok(());
+        }
         if last {
             return self.finish(open, pending).await;
         }
@@ -363,7 +396,15 @@ impl Vfs {
 
     async fn store(&self, open: &Arc<OpenFile>, pending: Pending) -> Result<()> {
         open.state().is_complete(pending.changes);
-        let _uploading = open.uploading.lock().await;
+        let _uploading = loop {
+            let path = open.state().path.clone();
+            self.renames.copied(&path).await;
+            let uploading = open.uploading.lock().await;
+            // Or the copy would not have these changes, and the original could not be deleted.
+            if self.renames.copying(&open.state().path).is_none() {
+                break uploading;
+            }
+        };
         self.store_now(open, pending).await
     }
 
@@ -389,7 +430,7 @@ impl Vfs {
             .storage
             .upload(path, file, &media_type, &pending.expected);
         let stored = match stored.await {
-            Err(e) if is_conflict(&e) => self.already_stored(&pending).await.ok_or(e),
+            Err(e) if is_conflict(&e) => self.unless_stored(path, &pending.file, e).await,
             stored => stored,
         };
         let stored = stored.inspect_err(|_| open.state().failures += 1)?;
@@ -400,24 +441,48 @@ impl Vfs {
         Ok(())
     }
 
-    /// What the server holds, if that is what was to be uploaded. So it is if an earlier attempt
-    /// succeeded, but the connection was lost before the answer came.
-    async fn already_stored(&self, pending: &Pending) -> Option<Stored> {
-        let ours = pending.file.clone();
-        let length = ours.as_file().metadata().ok()?.len();
-        let found = self.storage.stat(&pending.path).await.ok()??;
-        if found.directory || found.size != length {
-            return None;
+    /// What to make of the `conflict` that the upload of `ours` to `path` has ended with. There is none if the
+    /// server holds just that. So it is if an earlier attempt succeeded, but the connection was lost before
+    /// the answer came.
+    ///
+    /// # Errors
+    /// The `conflict`, or what keeps the server from being asked for now.
+    pub(super) async fn unless_stored(
+        &self,
+        path: &StoragePath,
+        ours: &Arc<LocalFile>,
+        conflict: Error,
+    ) -> Result<Stored> {
+        match self.already_stored(path, ours).await {
+            Ok(Some(stored)) => Ok(stored),
+            Err(e) if matches!(e.kind(), ErrorKind::Io | ErrorKind::Busy) => Err(e),
+            _ => Err(conflict),
         }
-        let theirs = LocalFile::new(&self.spool).ok()?;
-        let found = self.storage.download(&pending.path, theirs.path()).await;
-        let etag = found.ok()??.etag;
+    }
+
+    async fn already_stored(
+        &self,
+        path: &StoragePath,
+        ours: &Arc<LocalFile>,
+    ) -> Result<Option<Stored>> {
+        let failed = |e: std::io::Error| local(path, &e);
+        let length = ours.as_file().metadata().map_err(failed)?.len();
+        let found = self.storage.stat(path).await?;
+        if found.is_none_or(|found| found.directory || found.size != length) {
+            return Ok(None);
+        }
+        let theirs = LocalFile::new(&self.spool).map_err(failed)?;
+        let found = self.storage.download(path, theirs.path()).await?;
+        let ours = ours.clone();
         let same = tokio::task::spawn_blocking(move || are_equal(ours.path(), theirs.path()));
-        let same = same.await.ok()?.ok()?;
-        same.then(|| Stored {
-            path: pending.path.clone(),
-            etag,
-        })
+        let same = same
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(failed)?;
+        Ok(found.filter(|_| same).map(|found| Stored {
+            path: path.clone(),
+            etag: found.etag,
+        }))
     }
 
     /// Notes that the server has the first `changes` changes to a file, and where.
@@ -637,6 +702,7 @@ impl Vfs {
     /// Deletes the file at `path`. Those who have it open can go on using what they changed, but that
     /// is not uploaded any more.
     pub async fn remove_file(&self, path: &StoragePath) -> Result<()> {
+        self.renames.shown_ended(path).await;
         let open = self.files().get(path).cloned();
         let Some(open) = open else {
             self.storage.delete(path, false).await?;
@@ -674,12 +740,26 @@ impl Vfs {
     /// Deletes the local copies, for a program that is about to end. Some may still be in use. They stay if
     /// there are changes in them that could not be saved in the recovery directory.
     pub fn discard_copies(&self) {
+        for rename in self.renames.under_way() {
+            let (from, to) = (&rename.from, &rename.to);
+            warn!(
+                "{from} has not been renamed yet. It is still there, and a part of it may be at {to}"
+            );
+        }
         self.spool.remove();
     }
 
     /// Uploads everything that is still to be uploaded. To be called once nothing uses the filesystem
     /// any more. What cannot be uploaded is left in the recovery directory.
     pub async fn shut_down(&self) {
+        self.ending.send_replace(true);
+        for rename in self.renames.under_way() {
+            info!(
+                "Waiting until {} has been copied to {}",
+                rename.from, rename.to
+            );
+        }
+        self.renames.all_ended().await;
         let uploads = stream::iter(self.open_files());
         let uploads = uploads.for_each_concurrent(UPLOADS_AT_ONCE, |open| async move {
             if !open.state().is_changed() {

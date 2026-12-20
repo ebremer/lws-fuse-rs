@@ -318,7 +318,7 @@ unmounted, that takes 5 s, a limit within `fuser`.*
   never with `Depth: infinity`, which could remove members the listing didn't show. *Eight files at a time,
   and nothing is deleted before all is copied. If something cannot be copied, what was copied is deleted
   again; the Java client leaves it. `mv` copies a larger directory itself; on Windows, renaming one fails
-  as if to another drive. There a rename may also take 10 minutes at most, which is WinFsp's limit.*
+  as if to another drive.*
 - [x] **P6-4** Open files follow a rename, and a file replaced by one is never uploaded over it. *They can
   be read and written while it goes on. A file that the server has never had is not copied: its first
   upload goes to the new path. On Linux the inode numbers move along, and on Windows the open directories
@@ -479,16 +479,30 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   `POST`.
 - [x] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. *What is created, replaced, deleted or moved here is now changed in the listing that is
-  kept for 2 s, too, so that it need not be read again for that. With 1000 files
-  and the mock, on Linux `cp -r` takes 1.4 s instead of 5.3 s, and `mv` 2.1 s instead of 7.2 s. On Windows robocopy
-  takes 1.6 s instead of 7.1 s, and moving them 3.8 s instead of 9.0 s.*
+  kept for 2 s, too, so that it need not be read again for that. Only the size is asked
+  for, as servers can store something else than they were sent: `lws-server` writes RDF in its own way. With 1000
+  files and the mock, on Linux `cp -r` takes 1.4 s instead of 5.3 s, and `mv` 2.2 s instead of 7.2 s. On Windows
+  robocopy takes 1.7 s instead of 7.1 s, and moving them 3.5 s instead of 9.0 s.*
 - [ ] **Remember the name that was asked for,** on servers that only create with `POST`. Programs look for a file
   under the name they gave it, and fail if the server has chosen another. The mount could answer to both for as long
   as it runs. But `.git` would then work today, and be `r-git` after the next mount. So a lasting place for the names
   is needed, such as the linkset.
-- [ ] **Renaming without holding up the drive** on Windows: answer at once, and copy in the background. Failures
+- [x] **Renaming without holding up the drive** on Windows: answer at once, and copy in the background. Failures
   could then only be logged.
+  - *A rename that is done within a second is as before, with its errors. Only then is it answered, and looks done:
+    the new path leads to the original until that is copied, and then to the copy (`vfs/renames.rs`).*
+  - *Files can be read, changed and created in it meanwhile. Uploads wait until it is copied. What needs the old name,
+    or would change what is being copied, waits for the end, and then the drive waits with it, as before.*
+  - *Renames that have nothing to do with each other do not wait for each other any more.*
+  - *What fails for now is tried again, since nobody can be told. What the server refuses has its old name again.*
+  - *The rename of 900 files on `lws-server` was answered after 1.0 s. Meanwhile another program could read, write and
+    list on the drive, and waited 1.1 s at most.*
 - [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
+
+*The tests guard what was done here on 2026-12-19 (recovery, listings and renames): of 118 deliberate breakages, 84 were
+caught at first, and all but three after tests had been added. Those three remove safeguards against things that happen
+at the same time, which no test can bring about for sure. With `lws-server`, lws-fuse was also killed on both systems
+while it uploaded 60 MB, with another file still open: the next mount uploaded the one and saved the other.*
 
 ## 7. Risks
 
@@ -498,8 +512,9 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   `chrono`, to convert file times, and `registry`, at build time only. Neither has a known vulnerability;
   `deny.toml` ignores exactly those two notices. Only `adapter/winfsp.rs` uses it, so replacing it stays a
   contained job.
-- **WinFsp locks the whole drive** during a rename. One that has to copy holds up everything else for as long
-  (measured in P10-3).
+- **WinFsp locks the whole drive** during a rename, and while a file is created or deleted. A rename is answered within
+  a second, whatever it takes (section 6). But if a program goes on with the old name at once, that has to wait, and the
+  drive with it.
 - **Servers change names** of what is created with `POST`. `lws-server` and `lwsd` replace all but the simplest
   characters, and neither decodes the percent-encoding that `Slug` has for the others (RFC 5023, 9.7.1): `é`
   becomes `C3-A9` or `C3A9`. `lwsd` also allows no name that begins with a dot. Programs that look for a file under

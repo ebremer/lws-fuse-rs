@@ -122,7 +122,16 @@ pub async fn answer(
         Some(Failure::RetryAfter(status, after)) => {
             Answer::status(*status).header(RETRY_AFTER, after)
         }
-        _ => lock(state).serve(&request, body, address),
+        _ => {
+            let rewrite =
+                settings.rewrite_turtle && text(&request, CONTENT_TYPE) == Some("text/turtle");
+            let body = if rewrite && !body.is_empty() {
+                [b"# As the server writes it\n", &body[..]].concat().into()
+            } else {
+                body
+            };
+            lock(state).serve(&request, body, address)
+        }
     };
     wait(settings.delay).await;
     if failure == Some(Failure::Disconnect) {

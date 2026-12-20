@@ -214,8 +214,7 @@ impl Storage {
                 _ => e,
             }
         })?;
-        let modified = replaced.metadata.last_modified_time();
-        self.tree.replaced(path, length_of(source).await, modified);
+        self.tree.replaced(path);
         Ok(Stored {
             path: path.clone(),
             etag: self.etag_after(url, replaced.etag).await,
@@ -337,19 +336,18 @@ impl Storage {
         if chosen != *path {
             warn!("The server chose another name for {path}: {chosen}");
         }
-        let (size, media_type) = match new {
-            New::Directory => (None, None),
-            New::File { source, media_type } => {
-                let size = length_of(source).await;
-                (modified.map(|_| size), Some(media_type.to_owned()))
-            }
+        let media_type = match new {
+            New::Directory => None,
+            New::File { media_type, .. } => Some(media_type.to_owned()),
         };
         let name = chosen.split().map(|(_, name)| name.to_owned());
         let member = Member {
             name: name.unwrap_or_default(),
             url: url.clone(),
             directory: new.is_directory(),
-            size,
+            // The server is asked for it when somebody wants to know. It can be another than that of what was
+            // uploaded: some store RDF as data, and write it differently.
+            size: None,
             modified,
             media_type,
         };
@@ -496,12 +494,6 @@ fn seconds(time: SystemTime) -> u64 {
 pub(super) fn exists(path: &StoragePath) -> Error {
     let message = format!("there is something at {path} already");
     Error::new(ErrorKind::Exists, message)
-}
-
-/// The size of a local file that has just been uploaded.
-async fn length_of(source: &Path) -> u64 {
-    let found = tokio::fs::metadata(source).await;
-    found.map(|found| found.len()).unwrap_or_default()
 }
 
 /// The content of the local file `source` as a request's body, and its length. Each piece sent is

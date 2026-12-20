@@ -6,6 +6,7 @@ mod media_type;
 mod open_file;
 mod read_ahead;
 mod recovery;
+mod renames;
 mod renaming;
 mod restoring;
 
@@ -15,13 +16,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{StreamExt, stream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::watch;
 
 use crate::storage::{Attributes, Member, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
 use journal::Spool;
 use open_file::OpenFile;
 use read_ahead::Block;
+use renames::Renames;
 
 pub use files::File;
 pub use open_file::Position;
@@ -37,6 +39,8 @@ const DIRECTORY_TTL: Duration = Duration::from_secs(1);
 const MANY_ATTRIBUTES: usize = 4096;
 /// How many beginnings of files to keep, which have 128 KiB at most.
 const MOST_BEGINNINGS: usize = 64;
+/// How often to list a directory again in which something is being changed.
+const LISTINGS: usize = 2;
 /// How many files of a directory to ask the server about at once.
 const SIZES_AT_ONCE: usize = 16;
 
@@ -106,9 +110,11 @@ pub struct Vfs {
     recent: Mutex<Recent>,
     /// To be locked before the state of a file, where both are needed.
     files: Mutex<OpenFiles>,
-    /// Held while something is renamed, so that this is done one after the other. A rename waits for
-    /// uploads, so an upload must not wait for a rename.
-    renaming: AsyncMutex<()>,
+    /// A rename waits for the uploads of what it copies. So an upload that has begun must not wait for a
+    /// rename.
+    renames: Renames,
+    /// Set when the filesystem is shut down.
+    ending: watch::Sender<bool>,
     /// The directory for the local copies.
     spool: Arc<Spool>,
     /// Itself, for what it does later.
@@ -129,7 +135,8 @@ impl Vfs {
             mounted: SystemTime::now(),
             recent: Mutex::default(),
             files: Mutex::default(),
-            renaming: AsyncMutex::default(),
+            renames: Renames::default(),
+            ending: watch::Sender::new(false),
             spool,
             me: me.clone(),
         }))
@@ -142,10 +149,22 @@ impl Vfs {
 
     /// What is at `path`.
     pub async fn stat(&self, path: &StoragePath) -> Result<Info> {
-        self.find(path).await?.ok_or_else(|| {
-            let message = format!("no such file or directory: {path}");
-            Error::new(ErrorKind::NotFound, message)
-        })
+        loop {
+            let place = self.renames.place_of(path);
+            let found = match &place {
+                Some(place) => self.find(place).await?,
+                None => None,
+            };
+            if found.is_some() || !self.renames.is_elsewhere(path, place.as_ref()).await {
+                return found.ok_or_else(|| missing(path));
+            }
+        }
+    }
+
+    /// What is at `path` on the server, which only differs from what is shown there while something is being
+    /// renamed. The other functions that are not public take such paths, too.
+    async fn look_at(&self, path: &StoragePath) -> Result<Info> {
+        self.find(path).await?.ok_or_else(|| missing(path))
     }
 
     async fn find(&self, path: &StoragePath) -> Result<Option<Info>> {
@@ -193,6 +212,52 @@ impl Vfs {
     /// What is in the directory at `path`, in the order of the names. That includes the files created
     /// here that have not been uploaded yet.
     pub async fn read_dir(&self, path: &StoragePath) -> Result<Vec<Entry>> {
+        let mut entries = loop {
+            let place = self.renames.place_of(path).ok_or_else(|| missing(path))?;
+            match self.entries_of(&place).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if !self.renames.is_elsewhere(path, Some(&place)).await {
+                        return Err(e);
+                    }
+                }
+                entries => break entries?,
+            }
+        };
+        let (gone, come) = self.renames.changes_in(path);
+        entries.retain(|entry| !gone.contains(&entry.name) && !come.contains(&entry.name));
+        for name in come {
+            let info = self.stat(&path.child(&name)?).await;
+            if let Ok(info) = info {
+                let place = entries.partition_point(|e| e.name < name);
+                entries.insert(place, Entry { name, info });
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn entries_of(&self, path: &StoragePath) -> Result<Vec<Entry>> {
+        let only_here = || {
+            let open = self.open_in(path).into_iter();
+            let here = open.filter(|(_, file)| file.state().length().is_some());
+            let names = here.filter_map(|(file, _)| {
+                let (directory, name) = file.split()?;
+                (directory == *path).then(|| name.to_owned())
+            });
+            names.collect::<Vec<_>>()
+        };
+        for _ in 0..LISTINGS {
+            let before = only_here();
+            let entries = self.list_now(path).await?;
+            // What was uploaded just now can be missing in an answer from before that.
+            let is_missing = |name: &String| !entries.iter().any(|e| e.name == *name);
+            if !before.iter().any(is_missing) {
+                return Ok(entries);
+            }
+        }
+        self.list_now(path).await
+    }
+
+    async fn list_now(&self, path: &StoragePath) -> Result<Vec<Entry>> {
         let listing = self.storage.listing(path, DIRECTORY_TTL).await?;
         let members: Vec<Member> = listing.members().cloned().collect();
         let entries = stream::iter(members).map(|member| self.entry(path, member));
@@ -258,6 +323,7 @@ impl Vfs {
     /// # Errors
     /// [`ErrorKind::Exists`] if there is something at `path`.
     pub async fn create_dir(&self, path: &StoragePath) -> Result<StoragePath> {
+        self.renames.shown_ended(path).await;
         if self.find(path).await?.is_some() {
             return Err(Error::new(ErrorKind::Exists, format!("{path} exists")));
         }
@@ -270,9 +336,10 @@ impl Vfs {
 
     /// Deletes the directory at `path`, which has to be empty.
     pub async fn remove_dir(&self, path: &StoragePath) -> Result<()> {
+        self.renames.shown_ended(path).await;
         // The server has to refuse this if there is something in it. But if it did not, that would be
         // lost.
-        self.check_empty(path).await?;
+        self.check_empty_now(path).await?;
         self.storage.delete(path, true).await?;
         self.forget(path);
         Ok(())
@@ -283,6 +350,11 @@ impl Vfs {
     /// # Errors
     /// [`ErrorKind::NotEmpty`] if it is not. A file counts that has not been uploaded yet.
     pub async fn check_empty(&self, path: &StoragePath) -> Result<()> {
+        self.renames.shown_ended(path).await;
+        self.check_empty_now(path).await
+    }
+
+    async fn check_empty_now(&self, path: &StoragePath) -> Result<()> {
         let open = self.open_in(path);
         let here = open.iter().any(|(_, f)| f.state().length().is_some());
         let listing = self.storage.listing(path, DIRECTORY_TTL).await?;
@@ -292,6 +364,11 @@ impl Vfs {
         }
         Ok(())
     }
+}
+
+fn missing(path: &StoragePath) -> Error {
+    let message = format!("no such file or directory: {path}");
+    Error::new(ErrorKind::NotFound, message)
 }
 
 /// What was learned from the server lately.

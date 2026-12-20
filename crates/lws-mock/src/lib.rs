@@ -136,6 +136,9 @@ pub struct Settings {
     pub length_required: bool,
     /// Wait this long after each piece of a request's body.
     pub read_pause: Duration,
+    /// Store something else than what was sent for Turtle: the same with a line before it, as servers do that
+    /// keep RDF as data, and write it in their own way.
+    pub rewrite_turtle: bool,
     /// Close each new connection after its first answer.
     pub close_connections: bool,
     /// Print each request to stdout.
@@ -183,6 +186,7 @@ impl Default for Settings {
             delete_members_too: false,
             length_required: false,
             read_pause: Duration::ZERO,
+            rewrite_turtle: false,
             close_connections: false,
             verbose: false,
         }

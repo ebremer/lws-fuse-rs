@@ -9,9 +9,9 @@ use std::io::{ErrorKind, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::process::Command;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use common::Mounted;
+use common::{Mounted, PATIENCE};
 use lws_mock::MockServer;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
@@ -173,6 +173,59 @@ async fn a_file_is_replaced_as_a_whole() {
     assert_eq!(server.text("/alice/doc").as_deref(), Some("v2"));
     assert_eq!(server.text("/alice/doc.bak").as_deref(), Some("v1"));
     assert!(!server.exists("/alice/doc.tmp"));
+}
+
+/// Windows does nothing else on the drive until it has an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_that_takes_long_does_not_hold_up_the_drive() {
+    let server = MockServer::start().await;
+    for i in 0..40 {
+        server.put_file(&format!("/alice/photos/p{i}.jpg"), "a photo");
+    }
+    server.put_file("/alice/other.txt", "other");
+    let mut mounted = Mounted::new(&server.root(), &[]);
+    let path = |name: &str| mounted.path(name);
+    assert_eq!(std::fs::read_dir(path("photos")).unwrap().count(), 40);
+    let names = || {
+        let names = std::fs::read_dir(&mounted.at).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    server.set(|s| s.delay = Duration::from_millis(250));
+    let renaming = Instant::now();
+    std::fs::rename(path("photos"), path("Holidays")).unwrap();
+    let answered = renaming.elapsed();
+    assert!(answered < Duration::from_millis(1900), "{answered:?}");
+    assert!(server.exists("/alice/photos/"), "it is too quick");
+
+    // It looks renamed, and everything else goes on. Each of these takes the server a few answers.
+    let working = Instant::now();
+    assert_eq!(names(), ["Holidays", "other.txt"]);
+    let photo = std::fs::read_to_string(path("Holidays/p7.jpg")).unwrap();
+    assert_eq!(photo, "a photo");
+    assert_eq!(std::fs::read_to_string(path("other.txt")).unwrap(), "other");
+    std::fs::write(path("new.txt"), "new").unwrap();
+    std::fs::write(path("Holidays/note.txt"), "a note").unwrap();
+    let worked = working.elapsed();
+    assert!(server.exists("/alice/photos/"), "not after {worked:?}");
+    let refused = std::fs::metadata(path("photos"));
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::NotFound);
+
+    server.set(|s| s.delay = Duration::ZERO);
+    let started = Instant::now();
+    while server.exists("/alice/photos/") || !server.exists("/alice/Holidays/note.txt") {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let note = server.text("/alice/Holidays/note.txt");
+    assert_eq!(note.as_deref(), Some("a note"));
+    assert_eq!(names(), ["Holidays", "new.txt", "other.txt"]);
+    let photos = std::fs::read_dir(path("Holidays")).unwrap();
+    assert_eq!(photos.count(), 41);
+    let log = mounted.stop();
+    assert!(log.contains("/photos is being copied"), "{log}");
 }
 
 /// Explorer, for one, has the directories open that it shows.

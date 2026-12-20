@@ -5,7 +5,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use lws_client::Url;
@@ -180,12 +180,9 @@ impl Tree {
     }
 
     /// Notes that this program has replaced the content of the file at `path`.
-    pub(super) fn replaced(&self, path: &StoragePath, size: u64, modified: Option<SystemTime>) {
+    pub(super) fn replaced(&self, path: &StoragePath) {
         self.change_listing_of(path, |members| {
-            let member = members.get_mut(path.split()?.1)?;
-            // Without the new date, the server is asked for both when somebody wants to know.
-            member.size = modified.map(|_| size);
-            member.modified = modified;
+            members.get_mut(path.split()?.1)?.size = None; // so that the server is asked
             Some(())
         });
     }

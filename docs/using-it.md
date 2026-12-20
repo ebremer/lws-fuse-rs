@@ -81,9 +81,19 @@ Linux copies them one by one itself. On Windows the rename fails: create the new
 
 A server that can move things to another directory does it in one step, however much is in it.
 
-On Windows everything else on the drive waits while a file or directory is being copied for a new name. With a
-large one and a slow connection that can take minutes. (This is how WinFsp works. On Linux only new files in the same
-directory have to wait.)
+On Windows nothing else is done on a drive while something on it is renamed. So if that takes longer than a second, it
+goes on in the background, and looks as if it were done:
+
+- The new name is there at once, with everything in it. You can go on working with it. What you change is uploaded when
+  the copy is complete.
+- Only to create directories in it, to delete or rename something in it, or to use the old name again, has to wait. So
+  does everything else on the drive then.
+- If the server cannot be reached meanwhile, it is tried again. If it refuses something, the old name is there again,
+  and lws-fuse says why: no program can be told any more.
+- Unmounting waits for it. If lws-fuse is killed or stopped before that, the original is still there, and a part of the
+  copy may be, too.
+
+On Linux a program waits until its rename is done. Meanwhile only new files in the same directory have to wait.
 
 ## What there is not
 

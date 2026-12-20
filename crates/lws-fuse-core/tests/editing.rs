@@ -469,6 +469,52 @@ async fn a_saved_file_is_shown_as_the_server_has_it() {
     }
 }
 
+/// With the size of what was uploaded, programs would not read all of it.
+#[tokio::test]
+async fn a_file_that_the_server_has_changed_has_its_size_there() {
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        let server = MockServer::start().await;
+        server.set(|s| (s.put_creates, s.rewrite_turtle) = (put_creates, true));
+        let vfs = Mounted::of(&server);
+        for (p, content) in [("/a.ttl", "<a> <b> 1 ."), ("/b.txt", "a text")] {
+            vfs.save_new(p, "").await.unwrap();
+            vfs.save(p, content).await.unwrap();
+            vfs.save(p, content).await.unwrap();
+            let there = server.text(&format!("/alice{p}")).unwrap();
+            assert!(there.ends_with(content));
+            assert_eq!(vfs.size(p).await, Some(there.len() as u64), "{p}");
+            let entries = vfs.read_dir(&path("/")).await.unwrap();
+            let entry = entries.iter().find(|e| p.ends_with(&e.name)).unwrap();
+            assert_eq!(entry.info.size, there.len() as u64, "{p}");
+            assert_eq!(vfs.shown(p).await, there);
+        }
+        assert!(vfs.size("/a.ttl").await.unwrap() > 11, "it was changed");
+    }
+}
+
+/// Once it is uploaded, it is not only here any more. But the server may have been asked before that.
+#[tokio::test]
+async fn a_file_that_is_uploaded_while_its_directory_is_listed_is_shown() {
+    let server = MockServer::start().await;
+    server.set(|s| s.minimal_listing = true);
+    server.put_file("/alice/other.txt", "other");
+    let vfs = Mounted::of(&server);
+    let file = vfs.create(path("/new.txt")).await.unwrap();
+    vfs.write(&file, "x").await;
+    // To list it takes a while, as the size of this one has to be asked for.
+    server.set(|s| s.delay = Duration::from_millis(300));
+    let listed = tokio::spawn({
+        let vfs = vfs.vfs.clone();
+        async move { vfs.read_dir(&path("/")).await }
+    });
+    requested(&server, "HEAD /alice/other.txt").await;
+    server.set(|s| s.delay = Duration::ZERO);
+    vfs.close(&file).await.unwrap();
+    let listed = listed.await.unwrap().unwrap();
+    let names: Vec<_> = listed.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["new.txt", "other.txt"]);
+}
+
 /// A slow answer may tell how things were before the change.
 #[tokio::test]
 async fn an_answer_older_than_a_change_is_not_kept() {
@@ -502,17 +548,17 @@ async fn what_someone_else_saved_meanwhile_is_not_overwritten() {
     let new = vfs.create(path("/new.txt")).await.unwrap();
     vfs.write(&new, "my new one").await;
     server.put_file("/alice/doc.txt", "theirs");
-    server.put_file("/alice/new.txt", "their new one");
+    server.put_file("/alice/new.txt", "their new1"); // as long as the other
     tokio::time::sleep(Duration::from_millis(2100)).await; // so that the directory is listed again
 
     assert_eq!(kind(vfs.close(&file).await), Some(ErrorKind::Changed));
     assert_eq!(kind(vfs.close(&new).await), Some(ErrorKind::Exists));
     assert_eq!(server.text("/alice/doc.txt").as_deref(), Some("theirs"));
     let new = server.text("/alice/new.txt");
-    assert_eq!(new.as_deref(), Some("their new one"));
+    assert_eq!(new.as_deref(), Some("their new1"));
     assert_eq!(server.created(), [""; 0]);
     assert_eq!(vfs.shown("/doc.txt").await, "theirs");
-    assert_eq!(vfs.shown("/new.txt").await, "their new one");
+    assert_eq!(vfs.shown("/new.txt").await, "their new1");
     let mut saved = vfs.saved();
     saved.sort();
     assert_eq!(saved, ["base, mine", "my new one"]);
@@ -587,6 +633,33 @@ async fn lose_answers(put_creates: PutCreates) {
     }
     vfs.close(&file).await.unwrap();
     assert!(vfs.saved().is_empty());
+}
+
+/// Nor is it one if the server cannot be asked what it has.
+#[tokio::test]
+async fn what_cannot_be_compared_for_now_is_no_conflict() {
+    let server = MockServer::start().await;
+    let vfs = Mounted::with(&server, MOMENT, MOMENT);
+    let file = vfs.create(path("/a.txt")).await.unwrap();
+    vfs.write(&file, "v1").await;
+    let failed = || Some(Failure::Status(502));
+    server.plan([
+        None,                      // a `PUT`, which creates nothing
+        Some(Failure::Disconnect), // the `POST`, which does
+        None,                      // half a moment later the directory is listed, and has it
+        failed(),                  // but it cannot be read
+        None,
+        failed(),
+    ]);
+    assert_eq!(kind(vfs.close(&file).await), Some(ErrorKind::Io));
+    drop(file);
+    let started = Instant::now();
+    while vfs.copies() > 0 || !vfs.saved().is_empty() {
+        assert!(started.elapsed() < PATIENCE, "{:?}", vfs.saved());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(server.created(), ["/alice/a.txt"]);
+    assert!(server.count("GET /alice/a.txt") > 1);
 }
 
 #[tokio::test]
