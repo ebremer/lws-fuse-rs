@@ -511,6 +511,9 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 - [ ] **Copy access rules, instead of refusing to rename.** The server can send them as N-Triples, in which the old URLs are
   easy to find. To expose nothing, the copy has to be created empty, then get the rules, and only then the content.
   Nothing in LWS says that a server takes them like that, so it would only be for Web Access Control.
+- [ ] **The date of a directory is late:** it comes from a listing that is kept for 2 s, so what is created in the
+  directory changes its date only then. If `tar` reads it meanwhile, it says "file changed as we read it" and ends
+  with 1, although the archive is complete. Reading the listing again each time would make creating many files slow.
 - [x] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. *What is created, replaced, deleted or moved here is now changed in the listing that is
   kept for 2 s, too, so that it need not be read again for that. Only the size is asked
