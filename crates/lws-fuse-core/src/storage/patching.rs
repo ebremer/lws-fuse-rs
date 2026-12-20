@@ -97,7 +97,8 @@ impl Storage {
                     .map(|m| m.len())
                     .unwrap_or_default();
                 debug!("Sent {sent} bytes with what has changed in {path}, which has {length}");
-                return Ok(Some(self.replaced(path, url, patched.etag).await));
+                let modified = patched.metadata.last_modified_time();
+                return Ok(Some(self.replaced(path, url, patched.etag, modified).await));
             }
             Err(e) => e,
         };

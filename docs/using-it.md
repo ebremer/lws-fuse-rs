@@ -75,7 +75,12 @@ On Linux a program learns that saving has failed when it closes the file, though
 does not for `echo … > file`. Windows has no way to tell it that, nor that a file could not be deleted. So look at
 what lws-fuse says if you are in doubt.
 
-This needs a server that sends strong `ETag`s, which LWS wants of them. Without those, the last one to save wins.
+Whether somebody else has changed a file, the server tells by its `ETag`, which LWS wants of it. Where it has only weak
+ones, or none, lws-fuse goes by the date of the version instead. That has whole seconds: a change by somebody else in the
+same second as the version that you began with is not noticed. Without a date either, the last one to save wins.
+
+If somebody else replaces a file while a program reads it, the program gets an error ("Stale file handle") for what it has
+not read yet, rather than the beginning of one version and the end of another. Opened again, the file is the new one.
 
 ## Names
 
@@ -211,7 +216,7 @@ Run it with more to read: `RUST_LOG=debug lws-fuse mount …` (in PowerShell `$e
 | "I/O error" | The server cannot be reached, has failed, or has answered something that makes no sense |
 | "File too large" | Larger than the server accepts |
 | "No space left on device", "There is not enough space on the disk" | The storage is full, or this computer is: large files are first put in its directory for temporary files |
-| "Stale file handle" | Somebody else has changed the file. Your version is in `.lws/recovery` |
+| "Stale file handle" | Somebody else has changed the file: while you changed it, and your version is in `.lws/recovery`, or while a program read it, which can open it again |
 | "Function not implemented" | The server cannot do this |
 | It says that the storage has no such root, or you may not see it | You are signed in as somebody who has no right to read it. If you have access to a container in it, mount that |
 | It says that WinFsp is not installed | Install it from <https://winfsp.dev/> |

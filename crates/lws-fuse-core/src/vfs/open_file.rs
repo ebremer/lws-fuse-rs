@@ -338,11 +338,11 @@ impl State {
     }
 
     /// Notes that the server has the first `changes` changes, in the version with this `ETag`.
-    pub fn is_uploaded(&mut self, changes: u64, etag: Option<&str>) {
+    pub fn is_uploaded(&mut self, changes: u64, etag: Option<&str>, modified: Option<SystemTime>) {
         self.uploaded = changes;
-        self.expected = Expected::version(etag);
+        self.expected = Expected::of(etag, modified);
         self.changed.are_uploaded(changes, self.changes);
-        self.replaces = None;
+        self.replaces = modified;
         self.failures = 0;
         self.write_down();
     }
@@ -378,7 +378,7 @@ impl State {
     pub fn load(&mut self, copy: LocalCopy, found: Download) {
         if self.copy.is_none() {
             self.copy = Some(copy);
-            self.expected = Expected::version(found.etag.as_deref());
+            self.expected = Expected::of(found.etag.as_deref(), found.modified);
             self.changed = Changes::nothing();
             self.media_type = found.media_type.or(self.media_type.take());
             self.modified = found.modified.or(self.modified);
@@ -590,7 +590,7 @@ mod tests {
         let (file, spool, _directory) = new_file();
         let mut state = file.state();
         let changes = state.changes;
-        state.is_uploaded(changes, Some("\"1\""));
+        state.is_uploaded(changes, Some("\"1\""), None);
         assert!(!state.is_changed());
         state.resize(0, &spool).unwrap();
         state.write(Position::At(7), b"", &spool).unwrap();
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(std::fs::read(pending.copy.file.path()).unwrap(), b"first");
         assert_eq!(read(&state), b"first and second");
 
-        state.is_uploaded(pending.changes, Some("\"1\""));
+        state.is_uploaded(pending.changes, Some("\"1\""), None);
         assert!(state.is_changed());
         let pending = state.pending().unwrap();
         assert_eq!(pending.expected, Expected::Version("\"1\"".into()));
@@ -654,7 +654,7 @@ mod tests {
         state.write(Position::End, b"old", &spool).unwrap();
         let old = || state.pending().unwrap();
         let (waiting, pending) = (old(), old());
-        state.is_uploaded(pending.changes, Some("\"1\""));
+        state.is_uploaded(pending.changes, Some("\"1\""), None);
         (state.put_off, state.rescued) = (7, vec![rescued(1)]);
         state.renew(None);
         assert!(!state.is_changed() && state.length().is_none());
@@ -703,14 +703,14 @@ mod tests {
         state.write(Position::End, b"3", &spool).unwrap();
         assert_eq!(complete(&state), Some(false));
         assert_eq!(spool.entries().len(), 2);
-        state.is_uploaded(pending.changes, Some("\"1\""));
+        state.is_uploaded(pending.changes, Some("\"1\""), None);
         drop(pending);
         let (unsent, _) = written(&spool, &state).unwrap();
         assert_eq!(unsent.expected, Expected::Version("\"1\"".into()));
         assert_eq!(spool.entries().len(), 1);
 
         let changes = state.changes;
-        state.is_uploaded(changes, Some("\"2\""));
+        state.is_uploaded(changes, Some("\"2\""), None);
         assert!(spool.entries().is_empty(), "the server has everything");
         state.write(Position::End, b"4", &spool).unwrap();
         assert_eq!(complete(&state), Some(false));
@@ -724,7 +724,7 @@ mod tests {
         let (file, spool, _directory) = new_file();
         let mut state = file.state();
         let changes = state.changes;
-        state.is_uploaded(changes, Some("\"1\""));
+        state.is_uploaded(changes, Some("\"1\""), None);
         let copy = LocalFile::with_gaps(&spool, 100).unwrap();
         let missing = Parts::from_iter([(0, 100)]);
         state.copy = Some(LocalCopy::with_gaps(copy, 100, missing));
@@ -772,11 +772,12 @@ mod tests {
             (unsent.expected, unsent.replaces)
         };
         assert_eq!(replaced(&cleared), (Expected::Anything, Some(date(1))));
-        assert_eq!(replaced(&loaded), (Expected::Anything, Some(date(2))));
+        // A weak ETag says nothing about the version that can be relied on, but the date does.
+        assert_eq!(replaced(&loaded), (Expected::Dated(date(2)), Some(date(2))));
         // Of what was uploaded, the date is not known.
         let mut state = loaded.state();
         let changes = state.changes;
-        state.is_uploaded(changes, Some("W/\"2\""));
+        state.is_uploaded(changes, Some("W/\"2\""), None);
         state.write(Position::End, b"y", &spool).unwrap();
         drop(state);
         assert_eq!(replaced(&loaded), (Expected::Anything, None));

@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use bytes::BytesMut;
 use futures_util::stream;
+use httpdate::fmt_http_date;
 use lws_client::auth::{RequestParts, ResponseParts};
 use lws_client::{Body, Error as RequestError, HttpError, Url};
 use reqwest::header::{AUTHORIZATION, HeaderMap};
@@ -26,6 +27,9 @@ use crate::{Error, ErrorKind, Result, StoragePath};
 const PIECE: usize = 64 * 1024;
 /// How often to try to replace a file that someone else keeps changing.
 const OVERWRITES: usize = 3;
+/// What a change is refused with if the server has a version that was modified later than the date in it. A date has
+/// whole seconds, so a change in the same second is not noticed. It is only sent where there is no strong `ETag`.
+const IF_UNMODIFIED_SINCE: &str = "if-unmodified-since";
 
 /// What an upload has to find on the server. It fails otherwise, instead of overwriting what someone
 /// else has put there.
@@ -49,6 +53,15 @@ impl Expected {
         let strong = etag.filter(|etag| !etag.starts_with("W/"));
         strong.map_or(Self::Anything, |etag| Self::Version(etag.to_owned()))
     }
+
+    /// The version with `etag`, if that is a strong one, or else the one that was last `modified` at that time, if
+    /// the server has said so. Without either anything goes.
+    pub fn of(etag: Option<&str>, modified: Option<SystemTime>) -> Self {
+        match Self::version(etag) {
+            Self::Anything => modified.map_or(Self::Anything, Self::Dated),
+            version => version,
+        }
+    }
 }
 
 /// Where the server put an upload.
@@ -59,6 +72,8 @@ pub struct Stored {
     pub path: StoragePath,
     /// The `ETag` of the new version, if the server says.
     pub etag: Option<String>,
+    /// When the new version was last modified, if the server says. Without a strong `ETag`, that tells it.
+    pub modified: Option<SystemTime>,
 }
 
 /// What a new resource holds.
@@ -140,11 +155,12 @@ impl Storage {
         self.create(path, New::File { source, media_type }).await
     }
 
-    /// The version of the resource at `url`, if it was last modified at the time `at`.
+    /// The version of the resource at `url`, if it was last modified at the time `at`: its `ETag`, if that is a strong
+    /// one, or else that time. A server may not look at the time when it is sent, so it is compared here, too.
     async fn version_of(&self, path: &StoragePath, url: &Url, at: SystemTime) -> Result<Expected> {
         let found = self.head(url).await?;
         if found.last_modified_time().map(seconds) == Some(seconds(at)) {
-            return Ok(Expected::version(found.etag.as_deref()));
+            return Ok(Expected::of(found.etag.as_deref(), Some(at)));
         }
         let message = format!("{path} was changed on the server since it was read");
         Err(Error::new(ErrorKind::Changed, message))
@@ -175,7 +191,8 @@ impl Storage {
         let mut left = OVERWRITES;
         loop {
             left -= 1;
-            let current = Expected::version(self.head(url).await?.etag.as_deref());
+            let found = self.head(url).await?;
+            let current = Expected::of(found.etag.as_deref(), found.last_modified_time());
             match self.replace(path, url, source, media_type, &current).await {
                 Err(e) if e.kind() == ErrorKind::Changed && left > 0 => {}
                 result => return result,
@@ -197,9 +214,11 @@ impl Storage {
             let (body, length) = content(source, &sent).await?;
             let mut request = self.client.update(url, body, media_type);
             request = request.header("content-length", &length.to_string());
-            if let Expected::Version(etag) = expected {
-                request = request.if_match(etag);
-            }
+            request = match expected {
+                Expected::Version(etag) => request.if_match(etag),
+                Expected::Dated(at) => request.header(IF_UNMODIFIED_SINCE, &fmt_http_date(*at)),
+                _ => request,
+            };
             self.while_sending("PUT", url, &sent, request.send()).await
         };
         let replaced = self.with_retries(|| self.with_valid_token(put)).await;
@@ -211,20 +230,25 @@ impl Storage {
                 _ => e,
             }
         })?;
-        Ok(self.replaced(path, url, replaced.etag).await)
+        let modified = replaced.metadata.last_modified_time();
+        Ok(self.replaced(path, url, replaced.etag, modified).await)
     }
 
-    /// Notes that the resource at `url` has other content now, in the version with this `ETag`, if it was stated.
+    /// Notes that the resource at `url` has other content now, in the version with this `ETag` and date, as far as
+    /// they were stated.
     pub(super) async fn replaced(
         &self,
         path: &StoragePath,
         url: &Url,
         etag: Option<String>,
+        modified: Option<SystemTime>,
     ) -> Stored {
         self.tree.replaced(path);
+        let (etag, modified) = self.version_after(url, etag, modified).await;
         Stored {
             path: path.clone(),
-            etag: self.etag_after(url, etag).await,
+            etag,
+            modified,
         }
     }
 
@@ -320,6 +344,7 @@ impl Storage {
                             Ok(Stored {
                                 path: path.clone(),
                                 etag: None,
+                                modified: None,
                             })
                         }
                     };
@@ -358,27 +383,38 @@ impl Storage {
             media_type,
         };
         self.tree.put(&place, member);
+        let (etag, modified) = if new.is_directory() {
+            (None, None)
+        } else {
+            self.version_after(&url, etag, modified).await
+        };
         Stored {
             path: place,
-            etag: if new.is_directory() {
-                None
-            } else {
-                self.etag_after(&url, etag).await
-            },
+            etag,
+            modified,
         }
     }
 
-    /// The `ETag` after a change, which the answer has to state for a `GET` or `HEAD` only. Without it
-    /// the next change could not be made conditional.
-    async fn etag_after(&self, url: &Url, stated: Option<String>) -> Option<String> {
-        if stated.is_some() {
-            return stated;
+    /// What tells the version after a change: its `ETag`, and when it was last modified. The answer to a change need
+    /// not state them, only that to a `GET` or `HEAD`. Without them the next change could not be made conditional.
+    async fn version_after(
+        &self,
+        url: &Url,
+        etag: Option<String>,
+        modified: Option<SystemTime>,
+    ) -> (Option<String>, Option<SystemTime>) {
+        let is_strong = Expected::version(etag.as_deref()) != Expected::Anything;
+        if is_strong || (etag.is_some() && modified.is_some()) {
+            return (etag, modified);
         }
         match self.head(url).await {
-            Ok(found) => found.etag,
+            Ok(found) => {
+                let modified = found.last_modified_time();
+                (found.etag, modified)
+            }
             Err(e) => {
-                debug!("The new ETag of {url} is unknown: {e}");
-                None
+                debug!("The new version of {url} is unknown: {e}");
+                (etag, modified)
             }
         }
     }
@@ -415,10 +451,12 @@ impl Storage {
             return Err(Error::new(ErrorKind::NotFound, message));
         };
         let delete = || {
-            let mut request = self.client.delete(&url);
-            if let Expected::Version(etag) = expected {
-                request = request.if_match(etag);
-            }
+            let request = self.client.delete(&url);
+            let request = match expected {
+                Expected::Version(etag) => request.if_match(etag),
+                Expected::Dated(at) => request.header(IF_UNMODIFIED_SINCE, &fmt_http_date(*at)),
+                _ => request,
+            };
             self.within("DELETE", &url, request.send())
         };
         let mut deleted = self.with_retries(delete).await;

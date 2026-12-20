@@ -644,11 +644,16 @@ async fn the_resource_that_has_the_name_now_is_the_one_changed() {
 }
 
 #[test]
-fn a_weak_etag_is_no_condition() {
+fn a_weak_etag_is_no_condition_but_a_date_is() {
     assert_eq!(Expected::version(Some("W/\"1\"")), Expected::Anything);
     assert_eq!(Expected::version(None), Expected::Anything);
     let strong = Expected::Version("\"1\"".into());
     assert_eq!(Expected::version(Some("\"1\"")), strong);
+    let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    assert_eq!(Expected::of(Some("\"1\""), Some(at)), strong);
+    assert_eq!(Expected::of(Some("W/\"1\""), Some(at)), Expected::Dated(at));
+    assert_eq!(Expected::of(None, Some(at)), Expected::Dated(at));
+    assert_eq!(Expected::of(Some("W/\"1\""), None), Expected::Anything);
 }
 
 /// `lws-server` does, for one.

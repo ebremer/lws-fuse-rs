@@ -516,7 +516,30 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *One byte in a file of 1 GB, on a Halcyon on the same computer, until the file is closed: 1.7 s instead of 12 s on Linux,
     and 1.2 s instead of 22 s on Windows. Checked on 2026-12-20 with Halcyon, on both systems and in storages of all three
     kinds: files of 60 MB, also changed in mapped memory, a database, JSON and Turtle. None was downloaded whole.*
-- [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
+- [x] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads. *Where there is no strong
+  `ETag`, a change of a file, and its deletion after a rename, now carries the date of the version that it replaces
+  (`If-Unmodified-Since`). Before, it overwrote whatever was there. The answers to changes say the date of the new
+  version, or else it is asked for.*
+  - *A date has whole seconds, so a change by somebody else in the same second is not noticed. Both `lws-server` and
+    Halcyon compare dates in that way. As before, the server is asked first whether it still has that date, in case it
+    does not look at the header.*
+  - *`If-Range` would not help with reads: a client must not send a weak `ETag` in it, and a date only if it is
+    certain. But each answer says which version it is of. So what is read ahead of one open file is compared with what
+    was read first: by the `ETag`, weak or not, or else by the date. If somebody else has replaced the file meanwhile, the
+    program gets an error, rather than the beginning of one version and the end of another. That was so for strong
+    `ETag`s, too, and for a single read that the server answers in pieces. A rename does not count, as the copy is another
+    resource.*
+  - *The beginning of a file is kept for a moment for the next program that reads it. Once a read has found that the file
+    has changed, that is forgotten, as it is of the version before. Without that, a program that opened the file again at
+    once got the error, too: found on Halcyon.*
+  - *The tests guard this: of 29 deliberate breakages, 13 were caught at first, and 12 after more tests were added. Three
+    make no difference with the servers there are: patches need a strong `ETag` anyway, the mock always sends a date
+    with one, and the weak and the strong form of the same one only come together behind a proxy that compresses. One
+    showed a rule that was not needed. The tests for this also found that a test could take a copy in the recovery
+    directory for complete before it was.*
+  - *Checked on 2026-12-20 with Halcyon, on Windows and Linux: a program reads the beginning of a file of 8 MB, another
+    client replaces it, and what the program reads after that is refused ("Stale file handle" on Linux). Opened again, it
+    is the new one. The servers at hand all send strong `ETag`s, so the dates were only tried with the mock.*
 - [ ] **Two members with the same name** (C-25) show as one.
 - [x] **Copies lose the linkset's links** (C-24), and so do renamed files. *What is renamed keeps the links now that
   clients have made, with what they are about, their attributes and the types (`storage/links.rs`). Links between

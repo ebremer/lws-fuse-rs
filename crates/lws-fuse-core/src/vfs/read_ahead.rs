@@ -4,13 +4,16 @@
 //! least [`FIRST_WINDOW`] is fetched and kept, and the reads that follow are served from it. While
 //! they go on in sequence, the window doubles with each fetch, up to [`LAST_WINDOW`]. A read
 //! elsewhere starts again with the first.
+//!
+//! What is fetched has to be of the version that was read first. If somebody else replaces the file meanwhile, the
+//! program gets an error, rather than the beginning of one version and the end of another.
 
 use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::Result;
-use crate::storage::RangeRead;
+use crate::storage::{RangeRead, Validator};
+use crate::{Error, ErrorKind, Result, StoragePath};
 
 const FIRST_WINDOW: usize = 128 * 1024;
 const LAST_WINDOW: usize = 4 * 1024 * 1024;
@@ -22,6 +25,7 @@ pub(super) struct Block {
     start: u64,
     /// The file ends with it.
     at_end: bool,
+    version: Option<Validator>,
 }
 
 impl Block {
@@ -33,6 +37,7 @@ impl Block {
             data: Bytes::copy_from_slice(&self.data[..length]),
             start: 0,
             at_end: self.at_end && length == self.data.len(),
+            version: self.version.clone(),
         })
     }
 }
@@ -70,6 +75,8 @@ pub(super) struct ReadAhead {
     /// Where the next read begins, if it goes on in sequence.
     next: u64,
     window: usize,
+    /// The version of what was read, and where the file was then.
+    version: Option<(StoragePath, Validator)>,
 }
 
 impl Default for ReadAhead {
@@ -78,6 +85,7 @@ impl Default for ReadAhead {
             block: Block::default(),
             next: 0,
             window: FIRST_WINDOW,
+            version: None,
         }
     }
 }
@@ -88,8 +96,9 @@ impl ReadAhead {
         self.next == 0 && self.block.data.is_empty()
     }
 
-    /// Goes on from what someone else has fetched.
-    pub(super) fn begin_with(&mut self, block: Block) {
+    /// Goes on from what someone else has fetched of the file at `path`.
+    pub(super) fn begin_with(&mut self, path: &StoragePath, block: Block) {
+        self.version = block.version.clone().map(|v| (path.clone(), v));
         self.block = block;
     }
 
@@ -98,9 +107,14 @@ impl ReadAhead {
         self.block.beginning()
     }
 
-    /// Reads up to `length` bytes from `offset`, with `fetch` if the block does not hold them.
+    /// Reads up to `length` bytes from `offset` of the file at `path`, with `fetch` if the block does not hold them.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Changed`] if what is fetched is of another version than what was read before. A file that is at
+    /// another path now is another resource, as far as the server is concerned, and begins again.
     pub(super) async fn read<F, A>(
         &mut self,
+        path: &StoragePath,
         offset: u64,
         length: usize,
         fetch: F,
@@ -119,6 +133,17 @@ impl ReadAhead {
             }
             let wanted = length.max(self.window);
             let mut read = fetch(offset, wanted).await?;
+            let version = read.validator();
+            if let Some(now) = &version {
+                if let Some((at, was)) = &self.version {
+                    if at == path && was != now {
+                        let message =
+                            format!("{path} has been changed on the server while it was read");
+                        return Err(Error::new(ErrorKind::Changed, message));
+                    }
+                }
+                self.version = Some((path.clone(), now.clone()));
+            }
             if read.range_ignored {
                 read.data.truncate(length);
                 return Ok(read);
@@ -127,6 +152,7 @@ impl ReadAhead {
                 at_end: read.data.len() < wanted,
                 data: read.data.into(),
                 start: offset,
+                version,
             };
         }
         self.next = end;
@@ -138,6 +164,7 @@ impl ReadAhead {
             data: data[from..to].to_vec(),
             range_ignored: false,
             etag: None,
+            modified: None,
         })
     }
 }
@@ -148,6 +175,10 @@ mod tests {
     use std::cell::RefCell;
 
     const SIZE: usize = 3 * 1024 * 1024;
+
+    fn path() -> StoragePath {
+        StoragePath::parse("/f").unwrap()
+    }
 
     #[test]
     fn more_is_fetched_at_a_time_as_long_as_it_goes_on() {
@@ -188,9 +219,13 @@ mod tests {
                     data: self.file[from..to].to_vec(),
                     range_ignored: false,
                     etag: None,
+                    modified: None,
                 })
             };
-            let read = ahead.read(offset as u64, length, fetch).await.unwrap();
+            let read = ahead
+                .read(&path(), offset as u64, length, fetch)
+                .await
+                .unwrap();
             read.data
         }
     }
@@ -267,9 +302,10 @@ mod tests {
                     data: vec![1, 2, 3, 4, 5, 6],
                     range_ignored: true,
                     etag: None,
+                    modified: None,
                 })
             };
-            let read = ahead.read(0, 4, fetch).await.unwrap();
+            let read = ahead.read(&path(), 0, 4, fetch).await.unwrap();
             assert!(read.range_ignored, "fetched again");
             assert_eq!(read.data, [1, 2, 3, 4]);
         }

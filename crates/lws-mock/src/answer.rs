@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::channel::Channel;
@@ -12,8 +12,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{
     ACCEPT_RANGES, AUTHORIZATION, AsHeaderName, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    HeaderName, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED, LINK, LOCATION, RANGE, RETRY_AFTER,
-    TRANSFER_ENCODING, WWW_AUTHENTICATE,
+    HeaderName, IF_MATCH, IF_NONE_MATCH, IF_UNMODIFIED_SINCE, LAST_MODIFIED, LINK, LOCATION, RANGE,
+    RETRY_AFTER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -425,7 +425,11 @@ impl State {
         if resource.container {
             return Answer::status(409);
         }
-        if self.settings.versions_required && if_match.is_none() {
+        if is_modified_since(request, resource.modified) {
+            return Answer::status(412);
+        }
+        let dated = text(request, IF_UNMODIFIED_SINCE).is_some();
+        if self.settings.versions_required && if_match.is_none() && !dated {
             return Answer::status(428);
         }
         self.versions += 1;
@@ -435,12 +439,14 @@ impl State {
         resource.modified = SystemTime::now();
         self.stored.push(path.to_owned());
         let answer = Answer::status(204);
-        if self.settings.etag_on_writes {
-            let modified = httpdate::fmt_http_date(resource.modified);
-            let answer = answer.header(ETAG, resource.etag());
-            answer.header(LAST_MODIFIED, modified)
-        } else {
-            answer
+        if !self.settings.etag_on_writes {
+            return answer;
+        }
+        let modified = httpdate::fmt_http_date(resource.modified);
+        let answer = answer.header(LAST_MODIFIED, modified);
+        match resource.shown_etag(&self.settings) {
+            Some(etag) => answer.header(ETAG, etag),
+            None => answer,
         }
     }
 
@@ -469,6 +475,10 @@ impl State {
         let etag = self.resources.get(path).map(Resource::etag);
         let if_match = text(request, IF_MATCH);
         if if_match.is_some_and(|wanted| etag.as_deref() != Some(wanted)) {
+            return Answer::status(412);
+        }
+        let modified = self.resources.get(path).map(|r| r.modified);
+        if modified.is_some_and(|modified| is_modified_since(request, modified)) {
             return Answer::status(412);
         }
         if etag.is_none() {
@@ -604,12 +614,19 @@ impl Resource {
         format!("\"v{}\"", self.version)
     }
 
+    /// The `ETag` as the server shows it, if it does.
+    fn shown_etag(&self, settings: &Settings) -> Option<String> {
+        let weak = if settings.weak_etags { "W/" } else { "" };
+        let shown = !settings.no_etags || self.container;
+        shown.then(|| format!("{weak}{}", self.etag()))
+    }
+
     /// Adds the headers about the resource at `path`.
     fn describe(&self, answer: Answer, path: &str, settings: &Settings, origin: &str) -> Answer {
-        let weak = if settings.weak_etags { "W/" } else { "" };
-        let mut answer = answer
-            .header(ETAG, format!("{weak}{}", self.etag()))
-            .header(LAST_MODIFIED, httpdate::fmt_http_date(self.modified));
+        let mut answer = answer.header(LAST_MODIFIED, httpdate::fmt_http_date(self.modified));
+        if let Some(etag) = self.shown_etag(settings) {
+            answer = answer.header(ETAG, etag);
+        }
         let kind = self.kind();
         let (mut own_type, mut own_linkset) = (String::new(), String::new());
         if settings.user_defined_links {
@@ -724,6 +741,19 @@ impl Resource {
         }
         item.into()
     }
+}
+
+/// Whether a change has to be refused, as what it is about was modified later than its `If-Unmodified-Since` says. As
+/// in the header, only whole seconds count, and it does not count next to an `If-Match` (RFC 9110, 13.1.4).
+fn is_modified_since(request: &Parts, modified: SystemTime) -> bool {
+    let since = text(request, IF_UNMODIFIED_SINCE).and_then(|t| httpdate::parse_http_date(t).ok());
+    let seconds = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    };
+    let since = since.filter(|_| !request.headers.contains_key(IF_MATCH));
+    since.is_some_and(|since| seconds(modified) > seconds(since))
 }
 
 /// A date such as `2025-01-01T00:00:00Z`.

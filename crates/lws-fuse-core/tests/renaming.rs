@@ -614,20 +614,23 @@ async fn without_an_answer_to_the_deletion_the_copy_stays() {
     assert_eq!(everything(&vfs).await, expected);
 }
 
-/// Deleting it would lose the changes of whoever else has made them.
+/// Deleting it would lose the changes of whoever else has made them. Without a strong `ETag`, its date tells.
 #[tokio::test]
 async fn an_original_that_has_changed_since_it_was_copied_is_not_deleted() {
-    let server = MockServer::start().await;
-    server.put_file("/alice/a.txt", "v1");
-    let vfs = Mounted::of(&server);
-    server.set(|s| s.delay = PAUSE);
-    let (renamed, ()) = tokio::join!(rename(&vfs, "/a.txt", "/b.txt"), async {
-        requested(&server, "POST /alice/").await;
-        server.put_file("/alice/a.txt", "v2");
-    });
-    assert_eq!(kind(renamed.map(drop)), Some(ErrorKind::Changed));
-    server.set(|s| s.delay = Duration::ZERO);
-    assert_eq!(everything(&vfs).await, ["/a.txt=v2"]);
+    for etags in ["strong", "weak", "none"] {
+        let server = MockServer::start().await;
+        server.set(|s| (s.weak_etags, s.no_etags) = (etags == "weak", etags == "none"));
+        server.put_file("/alice/a.txt", "v1");
+        let vfs = Mounted::of(&server);
+        server.set(|s| s.delay = PAUSE);
+        let (renamed, ()) = tokio::join!(rename(&vfs, "/a.txt", "/b.txt"), async {
+            requested(&server, "POST /alice/").await;
+            server.change("/alice/a.txt", "v2");
+        });
+        assert_eq!(kind(renamed.map(drop)), Some(ErrorKind::Changed), "{etags}");
+        server.set(|s| s.delay = Duration::ZERO);
+        assert_eq!(everything(&vfs).await, ["/a.txt=v2"], "{etags}");
+    }
 }
 
 /// A local copy can be older than what the server has, and that is what is to be renamed.

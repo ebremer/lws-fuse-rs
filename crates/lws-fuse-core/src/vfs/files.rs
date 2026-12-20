@@ -209,7 +209,7 @@ impl Vfs {
             let recent = self.recent();
             if ahead.is_new() {
                 if let Some(block) = recent.beginning(path) {
-                    ahead.begin_with(block);
+                    ahead.begin_with(path, block);
                 }
             }
             recent.changes
@@ -219,7 +219,14 @@ impl Vfs {
             fetched = true;
             self.storage.read_range(path, from, length)
         };
-        let read = ahead.read(offset, length, fetch).await?;
+        let read = match ahead.read(path, offset, length, fetch).await {
+            Err(e) if e.kind() == ErrorKind::Changed => {
+                // What is kept of the file for the next program is of the version before, too.
+                self.forget(path);
+                return Err(e);
+            }
+            read => read?,
+        };
         if read.range_ignored {
             debug!("The server ignores ranges; {path} is read whole");
             file.open.state().whole = true;
@@ -609,6 +616,7 @@ impl Vfs {
         Ok(found.filter(|_| same).map(|found| Stored {
             path: path.clone(),
             etag: found.etag,
+            modified: found.modified,
         }))
     }
 
@@ -618,7 +626,7 @@ impl Vfs {
         let path = open.state().path.clone();
         files.is_at(open, &stored.path);
         let etag = stored.etag.as_deref();
-        open.state().is_uploaded(changes, etag);
+        open.state().is_uploaded(changes, etag, stored.modified);
         drop(files);
         self.forget(&path);
         self.forget(&stored.path);

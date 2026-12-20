@@ -133,7 +133,9 @@ impl Mounted {
             return Vec::new();
         };
         let saved = saved.map(|f| f.unwrap().path());
-        let mut saved: Vec<PathBuf> = saved.filter(|f| f.is_file()).collect();
+        // One that is still being written gets its name, and leaves this one, once it is complete.
+        let complete = saved.filter(|f| f.extension() != Some(std::ffi::OsStr::new("part")));
+        let mut saved: Vec<PathBuf> = complete.filter(|f| f.is_file()).collect();
         saved.sort_by_key(|f| std::fs::metadata(f).unwrap().modified().unwrap());
         let read = |f: &PathBuf| std::fs::read_to_string(f).unwrap();
         saved.iter().map(read).collect()

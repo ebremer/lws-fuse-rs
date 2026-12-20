@@ -109,6 +109,8 @@ pub struct Settings {
     pub anonymous_ranges: bool,
     /// The `ETag`s of files are weak.
     pub weak_etags: bool,
+    /// Files have no `ETag` at all, which LWS does not allow, but a date.
+    pub no_etags: bool,
     /// Send at most this many bytes of a range.
     pub max_range: Option<usize>,
     /// Begin every range this many bytes late, and say so in `Content-Range`.
@@ -180,7 +182,7 @@ pub struct Settings {
     pub links_on_creation: bool,
     /// Answer every `POST` and `PUT` with this status, and store nothing.
     pub write_status: Option<u16>,
-    /// Refuse with `428` a `PUT` that does not say which version it replaces.
+    /// Refuse with `428` a `PUT` that does not say which version it replaces, with an `ETag` or a date.
     pub versions_required: bool,
     /// Answer every `DELETE` with this status, and delete nothing.
     pub delete_status: Option<u16>,
@@ -228,6 +230,7 @@ impl Default for Settings {
             ignore_range: false,
             anonymous_ranges: false,
             weak_etags: false,
+            no_etags: false,
             max_range: None,
             range_shift: 0,
             claimed_length: None,
@@ -635,6 +638,19 @@ impl MockServer {
     /// The patches of data resources that were applied, in the order in which they were.
     pub fn patches(&self) -> Vec<Bytes> {
         self.state().patches.clone()
+    }
+
+    /// Replaces the content of the data resource at `path` as somebody else would, with another version, which was
+    /// modified at least a second after the one before, so that a date tells them apart.
+    pub fn change(&self, path: &str, content: impl Into<Bytes>) {
+        let mut state = self.state();
+        state.versions += 1;
+        let version = state.versions;
+        let resource = state.resources.get_mut(path).expect("a resource");
+        resource.data = content.into();
+        resource.version = version;
+        let later = resource.modified + Duration::from_secs(1);
+        resource.modified = SystemTime::now().max(later);
     }
 
     /// Replaces the content of the data resource at `path`, but not its `ETag`, as no server should.

@@ -21,8 +21,38 @@ pub struct RangeRead {
     /// The server sent the file from its beginning instead of the range. Reading it range by range
     /// transfers it again each time, so it is better [downloaded](Storage::download) once.
     pub range_ignored: bool,
-    /// The `ETag` of the version that this is of. `None` as well if not all of it is of the same.
+    /// The `ETag` of the version that this is of.
     pub etag: Option<String>,
+    /// When the version that this is of was last modified.
+    pub modified: Option<SystemTime>,
+}
+
+impl RangeRead {
+    /// What tells the version that this is of, if the server says.
+    pub(crate) fn validator(&self) -> Option<Validator> {
+        Validator::of(self.etag.as_deref(), self.modified)
+    }
+}
+
+/// What tells one version of a file from another, as far as the server says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Validator {
+    /// Its `ETag`, without what says that it is weak. A weak one can stay the same for another version, if the server
+    /// takes that for as good, but one that is not the same is certainly of another (RFC 9110, 8.8.3.2).
+    Tag(String),
+    /// Without an `ETag`, when it was last modified. That has whole seconds, so another version in the same second is
+    /// not seen.
+    Date(SystemTime),
+}
+
+impl Validator {
+    fn of(etag: Option<&str>, modified: Option<SystemTime>) -> Option<Self> {
+        match (etag, modified) {
+            (Some(etag), _) => Some(Self::Tag(etag.trim_start_matches("W/").to_owned())),
+            (None, Some(at)) => Some(Self::Date(at)),
+            (None, None) => None,
+        }
+    }
 }
 
 /// A file that was [downloaded](Storage::download).
@@ -56,6 +86,7 @@ struct Part {
     /// The size of the whole file, if the answer says so.
     total: Option<u64>,
     etag: Option<String>,
+    modified: Option<SystemTime>,
 }
 
 impl Storage {
@@ -168,6 +199,9 @@ impl Storage {
     }
 
     /// Reads up to `length` bytes from `offset`: all of them, unless the file ends before.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Changed`] if the server sends them in pieces, and the file is replaced meanwhile.
     pub async fn read_range(
         &self,
         path: &StoragePath,
@@ -182,6 +216,7 @@ impl Storage {
             data: Vec::new(),
             range_ignored: false,
             etag: None,
+            modified: None,
         };
         while read.data.len() < length {
             let from = offset + read.data.len() as u64;
@@ -199,11 +234,18 @@ impl Storage {
             };
             let end = from + part.data.len() as u64;
             let progress = !part.data.is_empty();
-            read.etag = if read.data.is_empty() {
-                part.etag
+            if read.data.is_empty() {
+                (read.etag, read.modified) = (part.etag, part.modified);
             } else {
-                read.etag.filter(|etag| part.etag.as_ref() == Some(etag))
-            };
+                let now = Validator::of(part.etag.as_deref(), part.modified);
+                if let (Some(was), Some(now)) = (read.validator(), now) {
+                    if was != now {
+                        let message =
+                            format!("{path} has been changed on the server while it was read");
+                        return Err(Error::new(ErrorKind::Changed, message));
+                    }
+                }
+            }
             read.data.extend(part.data);
             read.range_ignored = part.range_ignored;
             // A server may send less than it was asked for. That must not look like the end.
@@ -240,6 +282,7 @@ impl Storage {
             data,
             range_ignored,
             total,
+            modified: response.metadata.last_modified_time(),
             etag: response.metadata.etag,
         })
     }

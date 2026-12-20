@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::{StreamExt, stream};
 use lws_client::Url;
@@ -51,6 +51,8 @@ struct Original {
     media_type: Option<String>,
     /// The `ETag` that it had on the server.
     version: Option<String>,
+    /// When it was last modified on the server, if that is known.
+    modified: Option<SystemTime>,
     /// If this is the local copy of an open file: how many changes had been made to it by then.
     changes: Option<u64>,
     /// What belongs to it.
@@ -61,6 +63,7 @@ struct Original {
 struct Copied {
     from: StoragePath,
     version: Option<String>,
+    modified: Option<SystemTime>,
     changes: Option<u64>,
     /// What belongs to the original.
     beside: Beside,
@@ -383,7 +386,7 @@ impl Vfs {
             let etag = copy.stored.etag.as_deref();
             files.follow(&copy.from, &copy.stored.path, |state| {
                 match copy.changes {
-                    Some(changes) => state.is_uploaded(changes, etag),
+                    Some(changes) => state.is_uploaded(changes, etag, copy.stored.modified),
                     None => state.is_now(copy.version.as_deref(), etag),
                 }
                 state.media_type = Some(copy.media_type.clone());
@@ -913,7 +916,7 @@ impl Vfs {
 
     /// Deletes a file of which there is a copy, if it is still the version that was copied.
     async fn delete_original(&self, rename: &Rename, copied: &Copied) -> Result<()> {
-        let version = Expected::version(copied.version.as_deref());
+        let version = Expected::of(copied.version.as_deref(), copied.modified);
         let delete = |_| self.storage.delete_version(&copied.from, &version);
         self.persist(rename, delete).await
     }
@@ -1020,6 +1023,7 @@ impl Vfs {
                         copy: copy.copy,
                         media_type: copy.media_type,
                         version: Some(version),
+                        modified: None, // as the ETag tells the version
                         changes: Some(copy.changes),
                         beside: now.beside,
                     }));
@@ -1032,6 +1036,7 @@ impl Vfs {
             copy: LocalCopy::whole(file, found.length),
             media_type: found.media_type,
             version: found.etag,
+            modified: found.modified,
             changes: None,
             beside: found.beside,
         }))
@@ -1134,6 +1139,7 @@ impl Original {
         Copied {
             from: from.clone(),
             version: self.version,
+            modified: self.modified,
             changes: self.changes,
             beside: self.beside,
             stored,

@@ -379,9 +379,9 @@ async fn members_of_a_private_listing_are_found_by_their_usual_url() {
 
 // ---------------------------------------------------------------------- content
 
-/// Somebody can change the file between two requests for parts of it.
+/// Somebody can change the file between two requests for parts of it. That is not passed on as one.
 #[tokio::test]
-async fn what_is_read_of_two_versions_is_of_neither() {
+async fn what_is_read_of_two_versions_is_refused() {
     let server = MockServer::start().await;
     server.put_file("/alice/digits.txt", "0123456789");
     server.set(|s| (s.max_range, s.delay) = (Some(5), MOMENT));
@@ -393,9 +393,9 @@ async fn what_is_read_of_two_versions_is_of_neither() {
         server.put_file("/alice/digits.txt", "abcdefghij");
     };
     let (read, ()) = tokio::join!(storage.read_range(&digits, 0, 10), change);
-    let read = read.unwrap();
-    assert_eq!((&read.data[..], read.etag), (&b"01234fghij"[..], None));
+    assert_eq!(read.unwrap_err().kind(), ErrorKind::Changed);
     let read = storage.read_range(&digits, 0, 10).await.unwrap();
+    assert_eq!(read.data, b"abcdefghij");
     assert!(read.etag.is_some());
 }
 
@@ -413,8 +413,14 @@ async fn reads_only_the_range_asked_for() {
         data: b"234".to_vec(),
         range_ignored: false,
         etag: storage.etag(&path("/digits.txt")).await.unwrap(),
+        modified: storage
+            .stat(&path("/digits.txt"))
+            .await
+            .unwrap()
+            .unwrap()
+            .modified,
     };
-    assert!(expected.etag.is_some());
+    assert!(expected.etag.is_some() && expected.modified.is_some());
     assert_eq!(part, expected);
     for (offset, length, text) in [
         (8, 100, "89"),
