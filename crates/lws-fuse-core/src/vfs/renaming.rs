@@ -167,6 +167,7 @@ impl Vfs {
         self.forget(from);
         self.forget(to);
         if let Ok(now) = &renamed {
+            self.backups.replaced(now, self.options.save_time);
             self.tidy_up(now);
             if now != to {
                 self.forget(now);
@@ -179,6 +180,7 @@ impl Vfs {
     async fn rename_now(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
         let (from, to) = (&rename.from, &rename.to);
         self.refused().remove(from);
+        self.backups.forget(from);
         let directory = self.look_at(from).await?.directory;
         if from == to {
             return Ok(to.clone());
@@ -262,6 +264,7 @@ impl Vfs {
         }
         if !replace {
             if let Some(now) = self.relocate(&from, false, to).await? {
+                self.may_be_backup(&now, &from);
                 return Ok(now);
             }
         }
@@ -299,7 +302,9 @@ impl Vfs {
         self.give_up(to);
         let now = stored.path.clone();
         let copied = original.copied(from, stored, media_type);
-        if let Err(e) = self.copy_beside_file(rename, replace, &copied).await {
+        let beside = self.copy_beside_file(rename, replace, &copied).await;
+        let has_beside = *beside.as_ref().unwrap_or(&false);
+        if let Err(e) = beside {
             if replace {
                 warn!(
                     "{from} has been copied to {now}, but stays, as its links and its description have \
@@ -321,6 +326,9 @@ impl Vfs {
             return Err(e);
         }
         self.go_on_with_copy(rename, &now, &[copied], &Places::new());
+        if has_beside {
+            self.may_be_backup(&now, from);
+        }
         Ok(now)
     }
 
@@ -670,13 +678,22 @@ impl Vfs {
         Ok(Some(original.copied(from, stored, media_type)))
     }
 
-    /// Gives the copy of a file what belongs to the original.
+    /// Gives the file that was renamed to a backup before, and has been written anew, what belongs to the backup.
+    /// The `rename` is the way back.
+    pub(super) async fn copy_beside_backup(&self, rename: &Rename, beside: Beside) -> Result<()> {
+        let copies = Places::from([(rename.from.clone(), rename.to.clone())]);
+        let all = vec![(rename.from.clone(), beside)];
+        self.copy_beside(rename, true, all, &copies).await?;
+        Ok(())
+    }
+
+    /// Gives the copy of a file what belongs to the original. Returns whether there was anything.
     async fn copy_beside_file(
         &self,
         rename: &Rename,
         replace: bool,
         copied: &Copied,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let copies = Places::from([(copied.from.clone(), copied.stored.path.clone())]);
         let all = vec![(copied.from.clone(), copied.beside.clone())];
         self.copy_beside(rename, replace, all, &copies).await
@@ -697,7 +714,8 @@ impl Vfs {
             copies.insert(copy.from.clone(), copy.stored.path.clone());
             all.push((copy.from.clone(), copy.beside.clone()));
         }
-        self.copy_beside(rename, replace, all, &copies).await
+        self.copy_beside(rename, replace, all, &copies).await?;
+        Ok(())
     }
 
     async fn copy_beside(
@@ -706,19 +724,20 @@ impl Vfs {
         replace: bool,
         all: Vec<(StoragePath, Beside)>,
         copies: &Places,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (mut linked, mut described) = (Vec::new(), Vec::new());
         for (path, beside) in all {
             linked.extend(beside.linked.map(|l| (path.clone(), l)));
             described.extend(beside.described.map(|d| (path, d)));
         }
-        self.copy_links(rename, replace, linked, copies).await?;
-        self.copy_descriptions(rename, replace, described, copies)
-            .await
+        let links = self.copy_links(rename, replace, linked, copies);
+        let has_links = links.await?;
+        let descriptions = self.copy_descriptions(rename, replace, described, copies);
+        Ok(descriptions.await? || has_links)
     }
 
     /// Gives the links of what is `linked` to its copies. Those that lead to something that was copied, too,
-    /// then lead to the copy of that.
+    /// then lead to the copy of that. Returns whether there are any.
     ///
     /// An existing file or directory that is replaced has its own links, and keeps them.
     async fn copy_links(
@@ -727,7 +746,7 @@ impl Vfs {
         replace: bool,
         linked: Vec<(StoragePath, Linked)>,
         copies: &Places,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let read = linked.into_iter().map(|(from, linked)| async move {
             let links = self.persist(rename, |_| self.storage.links_of(&linked));
             links.await.map(|links| (from, links))
@@ -736,7 +755,7 @@ impl Vfs {
         let mut read = read?;
         read.retain(|(_, links)| !links.is_empty());
         if read.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let urls = self.persist(rename, |_| self.storage.urls_of(copies));
         let urls = &urls.await?;
@@ -753,11 +772,12 @@ impl Vfs {
             }
             Ok(())
         });
-        several(give.collect()).await.into_iter().collect()
+        let given: Result<Vec<()>> = several(give.collect()).await.into_iter().collect();
+        given.map(|_| true)
     }
 
     /// Gives what the descriptions of what is `described` say to those of the copies. What they say about something
-    /// that was copied, too, is about the copy then.
+    /// that was copied, too, is about the copy then. Returns whether they say anything.
     ///
     /// An existing file or directory that is replaced has its own description, and that stays as well.
     async fn copy_descriptions(
@@ -766,7 +786,7 @@ impl Vfs {
         replace: bool,
         described: Vec<(StoragePath, Described)>,
         copies: &Places,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let read = described.into_iter().map(|(from, described)| async move {
             let description = self.persist(rename, |_| self.storage.description_of(&described));
             let description = description.await?;
@@ -775,7 +795,7 @@ impl Vfs {
         let read: Result<Vec<_>> = several(read.collect()).await.into_iter().collect();
         let read: Vec<_> = read?.into_iter().flatten().collect();
         if read.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let urls = self.persist(rename, |_| self.storage.urls_of(copies));
         let urls = &urls.await?;
@@ -796,7 +816,8 @@ impl Vfs {
                 }
                 Ok(())
             });
-        several(give.collect()).await.into_iter().collect()
+        let given: Result<Vec<()>> = several(give.collect()).await.into_iter().collect();
+        given.map(|_| true)
     }
 
     /// Saves what belonged to `from` in the recovery directory, if its copy `to` could not be given it.

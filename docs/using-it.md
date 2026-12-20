@@ -91,9 +91,17 @@ that. What it says about the old URL is about the new one then, and everything e
 file is never changed, even if it is RDF that mentions the old URL.
 
 Programs that copy a file themselves, such as `cp` and the Explorer, only copy what is in it, and not its links, its
-description or its access rules. And some editors, such as vim, rename the old file to a backup when they save, write a
-new one, and delete the backup. The links and the description go with the backup then. In vim, `set backupcopy=yes`
-keeps them, as it writes to the old file instead.
+description or its access rules.
+
+Some editors, such as vim and Emacs, rename the old file to a backup when they save, and write a new one. lws-fuse
+notices that, and gives the new file the links and the description, too: before the backup is deleted, if that is done
+within ten seconds, or at once, if it is called like a backup (`notes.txt~`, `notes.txt.~1~`). If the server cannot
+take them at the moment, the backup cannot be deleted either, as they would be lost.
+
+There is one place on Windows where this does not help: the top folder of a storage that is mounted into a folder, and
+not at a drive letter. The vim, `mv` and other programs that come with Git for Windows, and those of Cygwin, think that
+a new name there is on another drive. So they copy the file and delete the original, and its links, its description and
+its access rules are lost. Use a drive letter with them.
 
 A server that can move things to another directory does it in one step, however much is in it. Nothing is lost then.
 

@@ -505,9 +505,21 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *LWS allows RDF to be its own description. Then there is nothing to do, and it is never overwritten with one.*
   - *The tests guard this: of 63 deliberate breakages, 57 were caught at first, and 5 after more tests were added. The
     last one showed a condition that was not needed. Checked on 2026-12-20 with `lws-server`, on Windows and Linux.*
-- [ ] **Some editors lose links and descriptions when they save.** vim renames the old file to a backup, which has them
-  then, writes a new file, and deletes the backup. If something is created where a file was renamed from shortly
-  before, it could be given them, too. Until then `set backupcopy=yes` helps in vim.
+- [x] **Some editors lose links and descriptions when they save.** vim renames the old file to a backup, which has
+  them then, writes a new file, and deletes the backup. *Now the new file is given them (`vfs/backups.rs`).*
+  - *That is done when the backup is deleted, if a new file has come to the old name right after the rename, and the
+    deletion right after that was uploaded: 10 s at most each. Vim with `backup`, and Emacs, keep the backup. So if it
+    is called like one, the new file gets them as soon as it is uploaded.*
+  - *A file that is only renamed keeps them for itself, also if there is another with the old name later.*
+  - *If it fails for now, the backup is not deleted. A file that has neither links nor a description costs nothing.*
+  - *Programs of Git for Windows and Cygwin cannot rename anything directly in the top folder of a storage that is
+    mounted into a folder: they get the volume of what does not exist yet from the drive around it, and give up with
+    `EXDEV` before asking. They copy then. With a drive letter, or in the folders below, they can.*
+  - *The tests for this showed that a new file could not have the name of one that the server had moved, if the
+    server leads requests for the old URL to the new one (`301`). Now it is created with a `POST` then.*
+  - *The tests guard this: of 35 deliberate breakages, 26 were caught at first, and 8 after more tests were added. The
+    other one showed a condition that was not needed. Checked on 2026-12-20 with vim on Windows and Linux, as it is,
+    with `backup`, and with `backupdir`. Emacs was not at hand.*
 - [x] **Renamed files lose access rules of their own,** and have those of their directory then, so that others may be able
   to read what they could not read before. *Now they are not renamed, nor is a directory with such a thing in it
   (`storage/rules.rs`), unless the user wants that (`--lose-access-rules`). Then it is only logged.*

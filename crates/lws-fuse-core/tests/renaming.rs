@@ -840,6 +840,27 @@ async fn the_server_moves_a_file_to_another_directory() {
     }
 }
 
+/// The server leads whoever asks for the old URL to the new one, whatever they want there.
+#[tokio::test]
+async fn a_new_file_or_directory_can_have_the_name_of_one_that_the_server_has_moved() {
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        let server = moving_server().await;
+        server.set(|s| (s.new_ids_on_move, s.put_creates) = (true, put_creates));
+        server.put_file("/alice/a.txt", "a");
+        server.put_file("/alice/d/x", "x");
+        server.mkdir("/alice/old/");
+        let vfs = Mounted::of(&server);
+        rename(&vfs, "/a.txt", "/old/a.txt").await.unwrap();
+        rename(&vfs, "/d", "/old/d").await.unwrap();
+        vfs.save_new("/a.txt", "new").await.unwrap();
+        vfs.create_dir(&path("/d")).await.unwrap();
+        let expected = ["/a.txt=new", "/old/a.txt=a", "/old/d/x=x"];
+        assert_eq!(everything(&vfs).await, expected);
+        assert_eq!(vfs.names("/").await, ["a.txt", "d", "old"]);
+        assert!(vfs.saved().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn the_server_moves_a_directory_whatever_is_in_it() {
     let server = moving_server().await;

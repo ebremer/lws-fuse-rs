@@ -1,5 +1,6 @@
 //! A storage as a filesystem: what the adapters serve to the operating system.
 
+mod backups;
 mod files;
 mod journal;
 mod media_type;
@@ -21,6 +22,7 @@ use tokio::sync::watch;
 
 use crate::storage::{Attributes, Member, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
+use backups::Backups;
 use journal::Spool;
 use open_file::OpenFile;
 use read_ahead::Block;
@@ -87,6 +89,9 @@ pub struct Options {
     /// Rename what has access rules of its own, too, although its copy does not have them. Otherwise that is
     /// refused.
     pub lose_rules: bool,
+    /// How long it may take an editor at most from one step of saving a file to the next: to rename the old file
+    /// to a backup, to create the new one, and to delete the backup once that is uploaded.
+    pub save_time: Duration,
 }
 
 impl Default for Options {
@@ -100,6 +105,7 @@ impl Default for Options {
             empty_delay: Duration::from_secs(2),
             retry_delay: Duration::from_secs(30),
             lose_rules: false,
+            save_time: Duration::from_secs(10),
         }
     }
 }
@@ -124,6 +130,9 @@ pub struct Vfs {
     rules_hidden: AtomicBool,
     /// What was not renamed, as it would have lost access rules, with the path that it was to have.
     refused: Mutex<HashMap<StoragePath, StoragePath>>,
+    /// What was renamed, and may be the backup of a file that is being saved. To be locked before `files`, where
+    /// both are needed.
+    backups: Backups,
     /// The directory for the local copies.
     spool: Arc<Spool>,
     /// Itself, for what it does later.
@@ -148,6 +157,7 @@ impl Vfs {
             ending: watch::Sender::new(false),
             rules_hidden: AtomicBool::new(false),
             refused: Mutex::default(),
+            backups: Backups::default(),
             spool,
             me: me.clone(),
         }))

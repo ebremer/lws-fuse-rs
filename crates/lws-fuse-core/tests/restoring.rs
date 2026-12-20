@@ -49,6 +49,7 @@ fn options(local: &TempDir) -> Options {
         empty_delay: MOMENT,
         retry_delay: LONG,
         lose_rules: false,
+        save_time: LONG,
     }
 }
 

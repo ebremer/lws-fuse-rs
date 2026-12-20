@@ -128,7 +128,9 @@ impl Vfs {
             }
             present.let_go(); // open here, but deleted on the server
         }
-        files.insert(path, open.clone());
+        files.insert(path.clone(), open.clone());
+        drop(files);
+        self.backups.replaced(&path, self.options.save_time);
         Ok(Some(File::on(open, true)))
     }
 
@@ -367,6 +369,10 @@ impl Vfs {
             Err(e) => self.keep(open, e).await,
         }
         self.drop_unused(open);
+        if result.is_ok() {
+            let path = open.state().path.clone();
+            self.hand_back_to(&path).await;
+        }
         result
     }
 
@@ -379,7 +385,7 @@ impl Vfs {
     }
 
     /// Uploads the changes made to a file until now, if there are any.
-    async fn upload(&self, open: &Arc<OpenFile>) -> Result<()> {
+    pub(super) async fn upload(&self, open: &Arc<OpenFile>) -> Result<()> {
         let pending = open.state().pending();
         self.upload_pending(open, pending).await
     }
@@ -500,6 +506,7 @@ impl Vfs {
         drop(files);
         self.forget(&path);
         self.forget(&stored.path);
+        self.backups.uploaded(&stored.path);
     }
 
     /// The media type to upload a file with: the one it has, or for a new file a guess.
@@ -703,9 +710,11 @@ impl Vfs {
     /// is not uploaded any more.
     ///
     /// # Errors
-    /// Those of [`check_kept`](Self::check_kept).
+    /// Those of [`check_kept`](Self::check_kept). And if it is the backup of a file that is being saved, and that
+    /// file cannot be given its links and its description now. They would be lost.
     pub async fn remove_file(&self, path: &StoragePath) -> Result<()> {
         self.check_kept(path).await?;
+        self.hand_back(path).await?;
         let open = self.files().get(path).cloned();
         let Some(open) = open else {
             self.storage.delete(path, false).await?;

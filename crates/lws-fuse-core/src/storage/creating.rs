@@ -162,9 +162,9 @@ impl Storage {
     /// Finds out what the failure of a `PUT` means: it may be a reason to try a `POST`.
     async fn put_failed(&self, path: &StoragePath, error: Error) -> Result<Put> {
         let status = status(&error);
-        if let Some(status @ 400..=501) = status {
-            // Something has the URL, which need not be in this directory. Or something has gone wrong in
-            // the server, perhaps after it was created.
+        if let Some(status @ 300..=501) = status {
+            // Something has the URL, which need not be in this directory, or had it before it was moved. Or
+            // something has gone wrong in the server, perhaps after it was created.
             let taken = matches!(status, 412 | 500) && {
                 self.tree.forget(path);
                 self.member(path).await?.is_some()

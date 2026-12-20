@@ -59,6 +59,7 @@ impl Mounted {
             empty_delay: MOMENT,
             retry_delay: LONG,
             lose_rules: false,
+            save_time: LONG,
         };
         change(&mut options);
         Self::at(&server.root(), local, options)
