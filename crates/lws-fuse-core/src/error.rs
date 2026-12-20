@@ -130,12 +130,27 @@ impl From<lws_client::Error> for Error {
                 .http_error()
                 .map_or(ErrorKind::Io, |h| ErrorKind::from_status(h.status.as_u16())),
         };
+        let message = match &e {
+            lws_client::Error::Transport(e) => format!("transport error: {}", causes(e)),
+            _ => e.to_string(),
+        };
         Self {
             kind,
-            message: e.to_string(),
+            message,
             source: Some(Arc::new(e)),
         }
     }
+}
+
+/// An error with what has caused it, since the first of them only says that a request has failed.
+pub(crate) fn causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        message = format!("{message}: {error}");
+        cause = error.source();
+    }
+    message
 }
 
 #[cfg(test)]

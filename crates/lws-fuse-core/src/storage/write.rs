@@ -207,18 +207,25 @@ impl Storage {
             // The file may have been replaced all the same, by this or by someone else.
             self.tree.forget_listing_of(path);
             match e.kind() {
-                ErrorKind::Changed => e.meaning(
-                    ErrorKind::Changed,
-                    format!("{path} was changed on the server since it was read"),
-                ),
+                ErrorKind::Changed => changed(path, e),
                 _ => e,
             }
         })?;
+        Ok(self.replaced(path, url, replaced.etag).await)
+    }
+
+    /// Notes that the resource at `url` has other content now, in the version with this `ETag`, if it was stated.
+    pub(super) async fn replaced(
+        &self,
+        path: &StoragePath,
+        url: &Url,
+        etag: Option<String>,
+    ) -> Stored {
         self.tree.replaced(path);
-        Ok(Stored {
+        Stored {
             path: path.clone(),
-            etag: self.etag_after(url, replaced.etag).await,
-        })
+            etag: self.etag_after(url, etag).await,
+        }
     }
 
     /// Creates the directory `path`, whose path is returned. This can be another than asked for: the
@@ -492,6 +499,12 @@ impl Storage {
 fn seconds(time: SystemTime) -> u64 {
     let since = time.duration_since(SystemTime::UNIX_EPOCH);
     since.unwrap_or_default().as_secs()
+}
+
+/// What a `412` to a change of the content of `path` means.
+pub(super) fn changed(path: &StoragePath, error: Error) -> Error {
+    let message = format!("{path} was changed on the server since it was read");
+    error.meaning(ErrorKind::Changed, message)
 }
 
 pub(super) fn exists(path: &StoragePath) -> Error {

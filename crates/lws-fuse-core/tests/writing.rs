@@ -1,12 +1,15 @@
 //! Changing a storage, against the mock LWS server.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::Renewed;
 use lws_client::Url;
-use lws_client::auth::{Authenticator, BoxFuture, RequestParts, ResponseParts};
+use lws_client::auth::Authenticator;
 use lws_fuse_core::storage::{Expected, Options, Storage, Stored};
 use lws_fuse_core::{ErrorKind, Result, StoragePath};
 use lws_mock::{Failure, MockServer, PutCreates, ROOT};
@@ -1018,35 +1021,6 @@ async fn a_large_upload_may_take_its_time_but_not_stand_still() {
     assert!(took < timeout * 20, "{took:?}");
 }
 
-/// Has the token renewed when the server refuses it.
-struct Renewed(Mutex<&'static str>);
-
-impl Authenticator for Renewed {
-    fn authorize<'a>(
-        &'a self,
-        request: &'a mut RequestParts,
-    ) -> BoxFuture<'a, lws_client::Result<()>> {
-        Box::pin(async {
-            let token = format!("Bearer {}", self.0.lock().unwrap());
-            request
-                .headers
-                .insert("authorization", token.parse().unwrap());
-            Ok(())
-        })
-    }
-
-    fn handle_challenge<'a>(
-        &'a self,
-        _: &'a RequestParts,
-        _: &'a ResponseParts,
-    ) -> BoxFuture<'a, lws_client::Result<bool>> {
-        Box::pin(async {
-            *self.0.lock().unwrap() = "second";
-            Ok(true)
-        })
-    }
-}
-
 #[tokio::test]
 async fn an_upload_whose_token_is_refused_is_sent_again_with_a_new_one() {
     let server = MockServer::start().await;
@@ -1057,7 +1031,7 @@ async fn an_upload_whose_token_is_refused_is_sent_again_with_a_new_one() {
         ("/b.txt", Expected::Nothing),
     ] {
         server.set(|s| s.required_token = Some("first".into()));
-        let tokens = Arc::new(Renewed(Mutex::new("first")));
+        let tokens = Arc::new(Renewed::from("first"));
         let client = Client::with(&server, Some(tokens), options());
         client.names("/").await;
         server.set(|s| s.required_token = Some("second".into()));

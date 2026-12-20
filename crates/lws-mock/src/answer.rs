@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 
 use crate::descriptions::described_at;
 use crate::links::linkset_of;
+use crate::patching::VCDIFF;
 use crate::{AccessRules, Failure, PutCreates, Resource, Settings, State, lock};
 
 pub const LWS: &str = "https://www.w3.org/ns/lws#";
@@ -282,6 +283,8 @@ impl State {
             Method::POST => return self.create(request, path, body, &origin),
             Method::PUT => return self.replace(request, path, body, &origin),
             Method::DELETE => return self.delete(request, path),
+            Method::PATCH => return self.patch_content(request, path, body),
+            Method::OPTIONS => return self.patches_taken(path),
             Method::GET | Method::HEAD => {}
             _ => return Answer::status(405),
         }
@@ -504,6 +507,7 @@ impl State {
             "type": "Storage",
             "service": [service],
         });
+        let mut capabilities = Vec::new();
         if !self.settings.movable.is_empty() {
             let mut capability = json!({
                 "type": "MoveResource",
@@ -513,7 +517,18 @@ impl State {
             if !self.settings.move_conforms_to.is_null() {
                 capability["conformsTo"] = self.settings.move_conforms_to.clone();
             }
-            document["capability"] = json!([capability]);
+            capabilities.push(capability);
+        }
+        let described = !self.settings.patches_undescribed;
+        if let Some(window) = self.settings.patch_window.filter(|_| described) {
+            capabilities.push(json!({
+                "type": "https://halcyon.is/ns/PatchFormats",
+                "https://halcyon.is/ns/patchFormat": ["application/json-patch+json", VCDIFF],
+                "https://halcyon.is/ns/maxPatchable": window,
+            }));
+        }
+        if !capabilities.is_empty() {
+            document["capability"] = capabilities.into();
         }
         let media_type = if earlier {
             "application/lws+cid"
@@ -584,7 +599,7 @@ impl Resource {
         }
     }
 
-    fn etag(&self) -> String {
+    pub fn etag(&self) -> String {
         format!("\"v{}\"", self.version)
     }
 

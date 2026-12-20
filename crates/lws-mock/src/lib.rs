@@ -8,6 +8,7 @@
 //! - `POST` to a container creates a resource in it, named after the `Slug`; `PUT` only replaces the
 //!   content of an existing one, unless [`PutCreates`] says more; `DELETE` refuses a container with
 //!   members; both honor `If-Match`;
+//! - `PATCH` changes a part of a data resource, if [`Settings::patch_window`] is set;
 //! - `<resource>.meta` is the linkset of a resource. Where the server lets clients move resources, a
 //!   JSON Patch of its `up` link does that;
 //! - `<resource>.desc` is the description of a resource, in Turtle;
@@ -26,6 +27,7 @@ mod answer;
 mod descriptions;
 mod links;
 mod moving;
+mod patching;
 mod protection;
 mod provider;
 
@@ -134,6 +136,17 @@ pub struct Settings {
     pub new_ids_on_move: bool,
     /// Answer every `PATCH` with this status, and move nothing.
     pub move_status: Option<u16>,
+    /// Take patches in VCDIFF for data resources, as Halcyon does, which make at most this many bytes at a time.
+    /// The answer to `OPTIONS` says so, and the description.
+    pub patch_window: Option<u64>,
+    /// Say nothing about that in the description.
+    pub patches_undescribed: bool,
+    /// Take such patches only for data resources of this media type.
+    pub patched_type: Option<&'static str>,
+    /// Answer every `OPTIONS` with this status.
+    pub options_status: Option<u16>,
+    /// Answer every `PATCH` of a data resource with this status, and change nothing.
+    pub patch_status: Option<u16>,
     /// Make the `ETag`s of linksets weak, which no `If-Match` matches.
     pub weak_linkset_etags: bool,
     /// The origin in the links to linksets.
@@ -221,6 +234,11 @@ impl Default for Settings {
             move_conforms_to: Value::Null,
             new_ids_on_move: false,
             move_status: None,
+            patch_window: None,
+            patches_undescribed: false,
+            patched_type: None,
+            options_status: None,
+            patch_status: None,
             weak_linkset_etags: false,
             linkset_origin: None,
             anchor_origin: None,
@@ -338,6 +356,8 @@ struct State {
     /// The present paths of the resources that a move has given another.
     renamed: BTreeMap<String, String>,
     last_patch: Option<Value>,
+    /// The patches of data resources that were applied.
+    patches: Vec<Bytes>,
     /// The paths of what may not be deleted, nor anything in it.
     undeletable: Vec<String>,
     /// How many requests are being answered, and the most that there were at a time.
@@ -594,6 +614,18 @@ impl MockServer {
     /// The body of the last `PATCH`, if it was JSON.
     pub fn last_patch(&self) -> Option<Value> {
         self.state().last_patch.clone()
+    }
+
+    /// The patches of data resources that were applied, in the order in which they were.
+    pub fn patches(&self) -> Vec<Bytes> {
+        self.state().patches.clone()
+    }
+
+    /// Replaces the content of the data resource at `path`, but not its `ETag`, as no server should.
+    pub fn tamper(&self, path: &str, content: impl Into<Bytes>) {
+        let mut state = self.state();
+        let resource = state.resources.get_mut(path).expect("a resource");
+        resource.data = content.into();
     }
 
     /// Serves `body` as the listing of the container at `path`.

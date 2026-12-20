@@ -43,14 +43,11 @@ impl Storage {
     /// Whether the server lets clients move files, or directories, to another directory. It has to say
     /// so, in a version of LWS that this client knows.
     pub async fn can_move(&self, directory: bool) -> bool {
-        let movable = self.movable.get_or_try_init(|| self.find_movable());
-        match movable.await {
-            Ok(movable) if directory => movable.directories,
-            Ok(movable) => movable.files,
-            Err(e) => {
-                debug!("Cannot find out what can be moved: {e}");
-                false
-            }
+        let movable = self.abilities().await.unwrap_or_default().movable;
+        if directory {
+            movable.directories
+        } else {
+            movable.files
         }
     }
 

@@ -5,19 +5,22 @@
 //! with that name.
 
 mod creating;
+pub(crate) mod delta;
 mod descriptions;
 mod discovery;
 mod links;
 mod listing;
 mod moving;
 mod navigation;
+mod patching;
 mod read;
 mod request;
 mod rules;
 mod write;
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use lws_client::auth::{Authenticator, same_origin};
@@ -42,6 +45,9 @@ pub use write::{Expected, Stored};
 /// transfers. So its limit is put out of the way, and `request` sets one on each answer and each
 /// piece of a body instead.
 const NO_LIMIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// What this program calls itself when it talks to a server.
+const NAME: &str = concat!("lws-fuse/", env!("CARGO_PKG_VERSION"));
 
 /// How a storage is accessed.
 #[derive(Debug, Clone)]
@@ -109,6 +115,8 @@ pub struct Beside {
 /// A mounted storage, or a container in one.
 pub struct Storage {
     client: Client,
+    /// For the requests that `client` cannot make. It follows no redirect, and knows no credentials.
+    plain: reqwest::Client,
     /// Adds credentials to the requests. `client` has it, too.
     authenticator: Option<Arc<dyn Authenticator>>,
     /// It was reported that the server wants some, if they carry none.
@@ -125,8 +133,12 @@ pub struct Storage {
     root: Url,
     options: Options,
     tree: navigation::Tree,
-    /// What can be moved, once that was needed and the server has said.
-    movable: OnceCell<discovery::Movable>,
+    /// What the storage can do, once that was needed and the server has said.
+    abilities: OnceCell<discovery::Abilities>,
+    /// The server has refused a patch, as it would any other.
+    refuses_patches: AtomicBool,
+    /// Whether it takes patches for files of a media type, as far as it was asked.
+    patched_types: Mutex<HashMap<String, bool>>,
 }
 
 impl Storage {
@@ -175,14 +187,15 @@ impl Storage {
             return Err(Error::new(ErrorKind::Invalid, message));
         }
         root.set_fragment(None);
-        let mut client = Client::builder()
-            .user_agent(concat!("lws-fuse/", env!("CARGO_PKG_VERSION")))
-            .timeout(NO_LIMIT);
+        let mut client = Client::builder().user_agent(NAME).timeout(NO_LIMIT);
         if let Some(authenticator) = &authenticator {
             client = client.authenticator_arc(authenticator.clone());
         }
+        let plain = reqwest::Client::builder().user_agent(NAME);
+        let plain = plain.redirect(reqwest::redirect::Policy::none()).build();
         Ok(Self {
             client: client.build()?,
+            plain: plain.map_err(lws_client::Error::from)?,
             authenticator,
             reported: AtomicBool::new(false),
             asks_for_versions: AtomicBool::new(false),
@@ -192,7 +205,9 @@ impl Storage {
             root,
             options,
             tree: navigation::Tree::default(),
-            movable: OnceCell::new(),
+            abilities: OnceCell::new(),
+            refuses_patches: AtomicBool::new(false),
+            patched_types: Mutex::default(),
         })
     }
 

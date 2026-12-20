@@ -1,7 +1,7 @@
 //! The state of an open file, shared by all handles on it.
 //!
-//! HTTP cannot change a part of a resource. So the first change has the whole file copied to a local
-//! file, where this and every further change is made, until the copy is uploaded.
+//! Not every server can change a part of a resource. So the first change has the whole file copied to a local
+//! file, where this and every further change is made, until the copy is uploaded, or what has changed in it.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::changes::{Changes, Parts};
 use super::journal::{Entry, LocalFile, Spool, Unsent};
 use super::recovery::Note;
 use crate::StoragePath;
@@ -52,6 +53,8 @@ pub(super) struct State {
     pub media_type: Option<String>,
     /// What the copy is based on.
     pub expected: Expected,
+    /// What can differ in the copy from that.
+    changed: Changes,
     /// When that was last modified, if the server said.
     replaces: Option<SystemTime>,
     /// How many changes were made here.
@@ -96,8 +99,11 @@ struct Copy {
 pub(super) struct Pending {
     pub path: StoragePath,
     pub file: Arc<LocalFile>,
+    pub length: u64,
     pub media_type: Option<String>,
     pub expected: Expected,
+    /// What can differ from that.
+    pub changed: Parts,
     replaces: Option<SystemTime>,
     /// How many there were. Those that come later are for the next upload.
     pub changes: u64,
@@ -150,6 +156,7 @@ impl OpenFile {
             modified,
             media_type,
             expected: Expected::Anything,
+            changed: Changes::everything(),
             replaces: modified,
             changes: 0,
             uploaded: 0,
@@ -310,15 +317,18 @@ impl State {
         Some(Pending {
             path: self.path.clone(),
             file: copy.file.clone(),
+            length: copy.length,
             media_type: self.media_type.clone(),
             expected: self.expected.clone(),
+            changed: self.changed.all().clone(),
             replaces: self.replaces,
             changes: self.changes,
             complete: self.complete,
         })
     }
 
-    /// What is still to be uploaded of what was `pending` before, as another upload may have ended since.
+    /// What is still to be uploaded of what was `pending` before, as another upload may have ended since. Less
+    /// than it says can differ from the version that the server has then.
     pub fn still_pending(&self, pending: Pending) -> Option<Pending> {
         let needed = self.is_changed() && pending.changes > self.uploaded;
         needed.then(|| Pending {
@@ -333,6 +343,7 @@ impl State {
     pub fn is_uploaded(&mut self, changes: u64, etag: Option<&str>) {
         self.uploaded = changes;
         self.expected = Expected::version(etag);
+        self.changed.are_uploaded(changes, self.changes);
         self.replaces = None;
         self.failures = 0;
         self.write_down();
@@ -373,6 +384,7 @@ impl State {
                 length: found.length,
             });
             self.expected = Expected::version(found.etag.as_deref());
+            self.changed = Changes::nothing();
             self.media_type = found.media_type.or(self.media_type.take());
             self.modified = found.modified.or(self.modified);
             self.replaces = found.modified;
@@ -411,7 +423,8 @@ impl State {
         if data.is_empty() {
             return Ok(0);
         }
-        self.change(spool, |mut file| {
+        let changed = (offset.min(length), offset.saturating_add(data.len() as u64));
+        self.change(spool, changed, |mut file| {
             if offset > length {
                 file.set_len(offset)?; // which fills the gap with zeros
             }
@@ -424,21 +437,24 @@ impl State {
     /// Cuts the local copy off at `size`, or fills it up with zeros. Without one, only clearing the
     /// file is possible, for which its content is not needed.
     pub fn resize(&mut self, size: u64, spool: &Arc<Spool>) -> io::Result<()> {
-        match &self.copy {
+        let length = match &self.copy {
             Some(copy) if copy.length == size => return Ok(()),
+            Some(copy) => copy.length,
             None if size == 0 => {
                 self.copy = Some(Copy::empty(spool)?);
                 self.touch(true);
                 return Ok(());
             }
-            _ => {}
-        }
-        self.change(spool, |file| file.set_len(size))
+            None => 0,
+        };
+        self.change(spool, (length, size), |file| file.set_len(size))
     }
 
+    /// Makes a change to the bytes from the first place in `changed` up to the second, if that is after it.
     fn change(
         &mut self,
         spool: &Arc<Spool>,
+        changed: (u64, u64),
         make: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         let copy = self.copy.as_mut().ok_or(io::ErrorKind::NotFound)?;
@@ -449,6 +465,10 @@ impl State {
         let length = file.metadata().map(|m| m.len());
         copy.length = length.unwrap_or(copy.length);
         let elsewhere = Arc::as_ptr(&copy.file) != before;
+        if elsewhere {
+            self.changed.begin(self.changes); // as somebody is uploading those before
+        }
+        self.changed.add(changed.0, changed.1);
         self.touch(elsewhere);
         made
     }

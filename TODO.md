@@ -473,6 +473,30 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *The tests guard this: of 47 deliberate breakages, 44 were caught at first, and the others after a test was
     added for each. Checked on 2026-12-19 with the programs and the access rules of P10-1: on `lws-server` all of
     them work now, vim's backups too, and only a name with a `%` is changed; on `lwsd` everything is as before.*
+- [x] **Changing one byte of a large file sends all of it.** *Now only what has changed is sent, as a VCDIFF delta (RFC 3284)
+  in a `PATCH`, if the server takes that (`storage/patching.rs`).*
+  - *LWS only names a patch format for JSON, so this is looked for on each server: in the storage description, where
+    Halcyon has a capability for it, or else in the `Accept-Patch` of an answer to `OPTIONS` (RFC 5789). The media type is
+    the one that Halcyon goes by, `application/vcdiff`, as none is registered.*
+  - *It is known which bytes a program has written (`vfs/changes.rs`), so nothing is compared, and the old content is not
+    needed. What is not certain counts as changed.*
+  - *A delta does not say what it was made from. So it is only sent with an `If-Match`, and each window has the checksum that
+    `xdelta3` gives it. If the server has other bytes than were downloaded, it refuses it.*
+  - *The server has to read and write the whole file all the same, and says nothing until then. So it has more time to
+    answer. Whatever it refuses is uploaded whole.*
+  - *It does not help if a program writes the file anew, as most editors do.*
+  - *The tests guard this: of 78 deliberate breakages, 63 were caught at first, and 12 after more tests were added. One showed
+    a rule that was not needed, one makes no difference, and one needs a disk that is full at the right moment. `xdelta3` has
+    made the right file from each of 144 patches. Checked on 2026-12-20 with Halcyon, on Windows and Linux: files of 60 MB, a
+    database, JSON and Turtle, in storages of all three kinds.*
+- [ ] **On Windows, changes through mapped memory may not arrive.** It seems that Windows writes them through the handle with
+  which a file was first mapped, such as that of a virus scanner. If that is closed, and the file was changed and uploaded
+  since, they are taken for changes to the older version. That is a conflict, so they end up in the recovery directory,
+  and the mount does not show them. It has been so since Phase 4, and was found on 2026-12-20. What is written through a
+  closed handle has to go to whoever has the file open now. A file that was only opened once is not concerned.
+- [ ] **The first change downloads the whole file,** although a patch would not need the rest of it. Then only what is read
+  would have to be there, and the local copy would have holes. But what is saved in the recovery directory has to be
+  complete, and so has what is renamed.
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
 - [x] **Copies lose the linkset's links** (C-24), and so do renamed files. *What is renamed keeps the links now that

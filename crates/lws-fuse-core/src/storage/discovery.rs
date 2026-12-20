@@ -9,12 +9,23 @@ use tracing::{debug, info, warn};
 
 use super::Storage;
 use super::listing::{self, is_json, strings};
+use super::patching::VCDIFF;
 use crate::{Error, ErrorKind, Result};
 
 /// A storage description, or else the JSON that a container is listed in. `application/lws+cid` and
 /// `application/lws+json` are what the drafts before 23 November 2026 called them.
 const ACCEPT: &str = "application/cid, application/lws+cid;q=0.9, application/ld+json;q=0.8, \
                       application/lws+json;q=0.7, application/json;q=0.6";
+
+/// What Halcyon calls the capability to change a part of a file, for which LWS has no name: the formats of the
+/// patches that it takes, and how much of a file it makes at a time.
+const PATCH_FORMATS: &str = "https://halcyon.is/ns/PatchFormats";
+const PATCH_FORMAT: &str = "https://halcyon.is/ns/patchFormat";
+const MAX_PATCHABLE: &str = "https://halcyon.is/ns/maxPatchable";
+/// How much is made at a time unless the server says: little enough for any that takes patches at all.
+pub(super) const USUAL_WINDOW: usize = 1 << 20;
+/// How much is made at a time at most, as it is held in memory here, too.
+const LARGEST_WINDOW: usize = 4 << 20;
 
 /// What a storage description says about the root.
 #[derive(Debug, PartialEq)]
@@ -36,6 +47,14 @@ impl Root {
 pub(super) struct Movable {
     pub files: bool,
     pub directories: bool,
+}
+
+/// What a storage can do beyond what each can.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Abilities {
+    pub movable: Movable,
+    /// It says that it takes patches for files of any type, with windows of at most this size.
+    pub patch_window: Option<usize>,
 }
 
 impl Storage {
@@ -112,8 +131,17 @@ impl Storage {
         }
     }
 
-    /// What the storage that the root is in lets clients move. An error is one that may pass.
-    pub(super) async fn find_movable(&self) -> Result<Movable> {
+    /// What the storage that the root is in can do; `None` if that cannot be found out for now.
+    pub(super) async fn abilities(&self) -> Option<Abilities> {
+        let abilities = self.abilities.get_or_try_init(|| self.find_abilities());
+        let abilities = abilities.await.copied();
+        abilities
+            .inspect_err(|e| debug!("Cannot find out what the storage can do: {e}"))
+            .ok()
+    }
+
+    /// An error is one that may pass.
+    async fn find_abilities(&self) -> Result<Abilities> {
         let found = match self.read_description().await {
             Ok(Some((url, body))) => parse(&url, &body),
             Ok(None) => Ok(None),
@@ -124,7 +152,11 @@ impl Storage {
             debug!("No usable storage description: {e}");
             None
         });
-        Ok(description.as_ref().map(movable).unwrap_or_default())
+        let abilities = description.as_ref().map(|description| Abilities {
+            movable: movable(description),
+            patch_window: patch_window(description),
+        });
+        Ok(abilities.unwrap_or_default())
     }
 
     /// Reads the storage description that the root leads to, if it does.
@@ -209,6 +241,20 @@ fn movable(description: &StorageDescription) -> Movable {
         files: capability.moves_data_resources(),
         directories: capability.moves_containers(),
     }
+}
+
+/// The largest window of a patch that a storage with this description takes, if it takes any.
+fn patch_window(description: &StorageDescription) -> Option<usize> {
+    let capability = description.capability(PATCH_FORMATS)?;
+    let formats = strings(capability.property(PATCH_FORMAT));
+    if !formats.contains(&VCDIFF) {
+        return None;
+    }
+    let largest = capability.property(MAX_PATCHABLE).and_then(Value::as_u64);
+    let largest = largest.map_or(USUAL_WINDOW, |most| {
+        usize::try_from(most).unwrap_or(LARGEST_WINDOW)
+    });
+    Some(largest.min(LARGEST_WINDOW)).filter(|window| *window > 0)
 }
 
 #[cfg(test)]
@@ -338,6 +384,37 @@ mod tests {
             let found = movable_with(moving(own.clone()), root.clone());
             assert_eq!(found, (expected, false), "{own} in {root}");
         }
+    }
+
+    /// As Halcyon describes it.
+    #[test]
+    fn patches_are_only_made_as_the_storage_takes_them() {
+        let window = |capability: Value| {
+            let url = Url::parse("https://s.example/").unwrap();
+            let document = json!({"type": "Storage", "capability": [capability]});
+            let description = parse(&url, document.to_string().as_bytes()).unwrap();
+            patch_window(&description.unwrap())
+        };
+        let both = json!(["application/json-patch+json", VCDIFF]);
+        for (formats, largest, expected) in [
+            (both.clone(), json!(8 << 20), Some(LARGEST_WINDOW)),
+            (both.clone(), json!(1000), Some(1000)),
+            (both.clone(), json!(u64::MAX), Some(LARGEST_WINDOW)),
+            (both.clone(), json!(0), None),
+            (both, Value::Null, Some(USUAL_WINDOW)),
+            (json!(VCDIFF), json!("many"), Some(USUAL_WINDOW)),
+            (json!(["application/json-patch+json"]), json!(1000), None),
+            (Value::Null, json!(1000), None),
+        ] {
+            let capability = json!({
+                "type": PATCH_FORMATS, PATCH_FORMAT: formats, MAX_PATCHABLE: largest
+            });
+            assert_eq!(window(capability.clone()), expected, "{capability}");
+        }
+        assert_eq!(
+            window(json!({"type": "MoveResource", PATCH_FORMAT: VCDIFF})),
+            None
+        );
     }
 
     #[test]

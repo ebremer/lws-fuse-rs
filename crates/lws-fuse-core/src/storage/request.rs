@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use lws_client::auth::RequestParts;
 use lws_client::model::{ResourceMetadata, StreamingResource};
 use lws_client::{HttpError, Url};
+use reqwest::Method;
+use reqwest::header::HeaderMap;
 use tracing::{debug, warn};
 
 use super::Storage;
@@ -100,15 +103,29 @@ impl Storage {
         sent: &AtomicU64,
         step: impl Future<Output = lws_client::Result<T>>,
     ) -> Result<T> {
+        self.while_working(method, url, sent, self.options.timeout, step)
+            .await
+    }
+
+    /// As [`while_sending`](Self::while_sending), where the server has so much to do that its answer may take
+    /// this long.
+    pub(super) async fn while_working<T>(
+        &self,
+        method: &str,
+        url: &Url,
+        sent: &AtomicU64,
+        timeout: Duration,
+        step: impl Future<Output = lws_client::Result<T>>,
+    ) -> Result<T> {
         let mut step = pin!(step);
         let mut before = sent.load(Ordering::Relaxed);
         loop {
-            if let Ok(result) = tokio::time::timeout(self.options.timeout, &mut step).await {
+            if let Ok(result) = tokio::time::timeout(timeout, &mut step).await {
                 return Ok(result.inspect_err(|e| self.report_unauthorized(e))?);
             }
             let now = sent.load(Ordering::Relaxed);
             if now == before {
-                let message = format!("{method} {url}: no answer in {:?}", self.options.timeout);
+                let message = format!("{method} {url}: no answer in {timeout:?}");
                 return Err(Error::new(ErrorKind::Io, message));
             }
             before = now;
@@ -125,6 +142,34 @@ impl Storage {
                 "{root} does not let everybody do everything, and you have not signed in (see --auth)"
             );
         }
+    }
+
+    /// The media types of the patches that the server takes for the resource at `url`, as its answer to `OPTIONS`
+    /// says. None at all if it does not say any. `lws-client` has nothing for that.
+    pub(super) async fn patch_formats(&self, url: &Url) -> Result<Vec<String>> {
+        let mut request = RequestParts {
+            method: Method::OPTIONS,
+            url: url.clone(),
+            headers: HeaderMap::new(),
+        };
+        if let Some(authenticator) = &self.authenticator {
+            authenticator.authorize(&mut request).await?;
+        }
+        let ask = self.plain.request(request.method, request.url);
+        let ask = async { Ok(ask.headers(request.headers).send().await?) };
+        let answer = self.within("OPTIONS", url, ask).await?;
+        let status = answer.status();
+        if matches!(status.as_u16(), 401 | 429 | 500..) {
+            let message = format!("OPTIONS {url}: {status}");
+            return Err(Error::new(ErrorKind::from_status(status.as_u16()), message));
+        }
+        let accepted = answer.headers().get_all("accept-patch").iter();
+        let accepted = accepted.filter_map(|value| value.to_str().ok());
+        let formats = accepted.flat_map(|value| value.split(','));
+        let formats = formats.map(|format| format.split(';').next().unwrap_or_default());
+        Ok(formats
+            .map(|format| format.trim().to_ascii_lowercase())
+            .collect())
     }
 
     /// The headers of the resource at `url`.

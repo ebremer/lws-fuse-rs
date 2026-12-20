@@ -3,6 +3,8 @@
 //! Changes are uploaded when the file is closed. One that fails is not lost: the changes are kept, for
 //! another attempt, and saved in a local file, in case that one comes to nothing as well.
 
+use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,7 @@ use super::open_file::{OpenFile, Pending, Position, Rescued, are_equal};
 use super::read_ahead::ReadAhead;
 use super::recovery::{self, Note};
 use super::{Info, Vfs, media_type};
-use crate::storage::{Expected, Stored};
+use crate::storage::{Expected, Stored, delta};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// The longest wait before another attempt to upload a file.
@@ -432,10 +434,16 @@ impl Vfs {
         };
         let media_type = self.media_type(&pending).await;
         let (path, file) = (&pending.path, pending.file.path());
-        let stored = self
-            .storage
-            .upload(path, file, &media_type, &pending.expected);
-        let stored = match stored.await {
+        let stored = match self.patch(&pending, &media_type).await {
+            Ok(Some(stored)) => Ok(stored),
+            Ok(None) => {
+                let expected = &pending.expected;
+                let stored = self.storage.upload(path, file, &media_type, expected);
+                stored.await
+            }
+            Err(e) => Err(e),
+        };
+        let stored = match stored {
             Err(e) if is_conflict(&e) => self.unless_stored(path, &pending.file, e).await,
             stored => stored,
         };
@@ -445,6 +453,50 @@ impl Vfs {
         drop(pending); // or the next change would have to make a copy
         self.settle(open, changes, stored);
         Ok(())
+    }
+
+    /// Has the server change only what is different in a file, if it can do that, and if much is saved by it.
+    /// `None` if the whole file is to be uploaded instead.
+    async fn patch(&self, pending: &Pending, media_type: &str) -> Result<Option<Stored>> {
+        let Expected::Version(etag) = &pending.expected else {
+            return Ok(None); // nobody knows what it would be applied to
+        };
+        let (path, length) = (&pending.path, pending.length);
+        if !pending.changed.are_worth_it(length) {
+            return Ok(None);
+        }
+        let Some(window) = self.storage.can_patch(path, media_type).await else {
+            return Ok(None);
+        };
+        let delta = match self.delta(pending, window).await {
+            Ok(delta) => delta,
+            Err(e) => {
+                debug!("Cannot write down what has changed in {path}: {e}");
+                return Ok(None);
+            }
+        };
+        let patched = self.storage.patch_file(path, delta.path(), length, etag);
+        patched.await
+    }
+
+    /// Writes down what has changed in a file, for a server that makes at most `window` bytes of it at a time.
+    async fn delta(&self, pending: &Pending, window: usize) -> io::Result<LocalFile> {
+        let delta = LocalFile::new(&self.spool)?;
+        let (file, changed, length) = (
+            pending.file.clone(),
+            pending.changed.clone(),
+            pending.length,
+        );
+        let write = move || {
+            let mut new = fs::File::open(file.path())?;
+            let mut to = BufWriter::new(delta.as_file());
+            delta::write(&mut new, length, changed.within(length), window, &mut to)?;
+            to.flush()?;
+            drop(to);
+            Ok(delta)
+        };
+        let written = tokio::task::spawn_blocking(write).await;
+        written.unwrap_or_else(|e| Err(e.into()))
     }
 
     /// What to make of the `conflict` that the upload of `ours` to `path` has ended with. There is none if the

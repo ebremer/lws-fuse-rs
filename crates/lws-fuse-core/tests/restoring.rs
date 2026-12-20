@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{LONG, MOMENT, Mounted, PATIENCE, arrives, kind, path};
 use lws_fuse_core::ErrorKind;
-use lws_fuse_core::vfs::{File, Options};
+use lws_fuse_core::vfs::{File, Options, Position};
 use lws_mock::{Failure, MockServer, PutCreates};
 use serde_json::json;
 use tempfile::TempDir;
@@ -98,6 +98,27 @@ async fn an_upload_that_was_cut_short_is_made_by_the_next_run() {
     assert_eq!(media_type.as_deref(), Some("text/turtle"));
     done(second).await;
     assert_eq!(server.created(), ["/alice/new.ttl"]);
+}
+
+/// The next run only knows that something has changed in it, and not what. So it does not say that nothing has.
+#[tokio::test]
+async fn a_large_file_is_uploaded_whole_by_the_next_run() {
+    let server = MockServer::start().await;
+    server.set(|s| s.patch_window = Some(1 << 20));
+    let mut content = "0123456789".repeat(50_000);
+    server.put_file("/alice/big.txt", content.clone());
+    let first = Mounted::of(&server);
+    let file = first.open(path("/big.txt"));
+    let written = first.vfs.write(&file, Position::At(250_000), b"!").await;
+    assert_eq!(written.unwrap(), 1);
+    let local = killed_while_closing(first, &server, file).await;
+
+    let second = next(&server, local).await;
+    content.replace_range(250_000..250_001, "!");
+    arrives(&server, "/alice/big.txt", &content).await;
+    done(second).await;
+    assert_eq!(server.count_method("PATCH"), 0);
+    assert_eq!(server.count_method("PUT"), 1);
 }
 
 #[tokio::test]

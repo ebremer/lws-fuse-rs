@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::Client;
 use crate::auth::{is_secure, same_issuer};
+use crate::error::causes;
 use crate::{Error, ErrorKind, Result};
 
 /// How long the provider may take to answer.
@@ -166,15 +167,4 @@ impl Provider {
             refresh_token: text("refresh_token").map(str::to_owned),
         })
     }
-}
-
-/// An error with what has caused it, since the first of them only says that a request has failed.
-fn causes(error: &dyn std::error::Error) -> String {
-    let mut message = error.to_string();
-    let mut cause = error.source();
-    while let Some(error) = cause {
-        message = format!("{message}: {error}");
-        cause = error.source();
-    }
-    message
 }

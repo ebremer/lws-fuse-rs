@@ -4,10 +4,11 @@
 
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use lws_client::Url;
+use lws_client::auth::{Authenticator, BoxFuture, RequestParts, ResponseParts};
 use lws_fuse_core::storage::{self, Storage};
 use lws_fuse_core::vfs::{File, Options, Position, Vfs};
 use lws_fuse_core::{ErrorKind, Result, StoragePath};
@@ -142,6 +143,41 @@ impl Mounted {
         let spool = std::fs::read_dir(self.local.path().join("spool")).unwrap();
         let spool = spool.map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count());
         spool.sum()
+    }
+}
+
+/// Has another token, `second`, when the server refuses the first one.
+pub struct Renewed(Mutex<&'static str>);
+
+impl From<&'static str> for Renewed {
+    fn from(token: &'static str) -> Self {
+        Self(Mutex::new(token))
+    }
+}
+
+impl Authenticator for Renewed {
+    fn authorize<'a>(
+        &'a self,
+        request: &'a mut RequestParts,
+    ) -> BoxFuture<'a, lws_client::Result<()>> {
+        Box::pin(async {
+            let token = format!("Bearer {}", self.0.lock().unwrap());
+            request
+                .headers
+                .insert("authorization", token.parse().unwrap());
+            Ok(())
+        })
+    }
+
+    fn handle_challenge<'a>(
+        &'a self,
+        _: &'a RequestParts,
+        _: &'a ResponseParts,
+    ) -> BoxFuture<'a, lws_client::Result<bool>> {
+        Box::pin(async {
+            *self.0.lock().unwrap() = "second";
+            Ok(true)
+        })
     }
 }
 

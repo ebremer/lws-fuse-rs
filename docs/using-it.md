@@ -20,7 +20,7 @@ otherwise act in your name.
 |---|---|
 | list a directory | list the container, page by page |
 | open and read a file | send the parts that are read, and more and more ahead while you go on |
-| save a file | replace it as a whole, when the program closes it |
+| save a file | replace it as a whole, when the program closes it, or only what has changed, if the server can do that |
 | create a file or a directory | create it under this name; if the server does not do that, in the container, and please use this name |
 | delete it | delete it; a directory only if it is empty |
 | move it to another directory | change where it is, if the server offers that; otherwise as for a new name |
@@ -29,6 +29,23 @@ otherwise act in your name.
 A change is on the server when the program has closed the file. A program that wants to be sure can flush it (`fsync`,
 `FlushFileBuffers`). An empty file is held back for 2 seconds, since most programs create a file and only then write
 to it.
+
+## Large files
+
+Before the first change to a file all of it is downloaded, unless the program clears it first. Then the changes are made
+in that copy, which is in the directory for temporary files. What is sent to the server when the file is closed depends
+on the server, and on the program:
+
+- **Only what has changed,** if the server takes patches in the format VCDIFF (RFC 3284). No specification says that an
+  LWS server has to, so lws-fuse looks for it: in the storage description, as Halcyon has it, and in what the server
+  says that it accepts for a file (`Accept-Patch`). You need not do anything for that.
+- **The whole file** otherwise, and always if that saves less than 64 KiB, or less than a quarter of the file. So it is
+  if the program writes the file anew, as most editors and office programs do. Databases, disk images, logs, and
+  programs that change the tags of pictures or music write only to the places that they change.
+
+A patch names the version that it is for, and has checksums of what is to come of it. If the server has something else, it
+refuses the patch, and nothing is changed there. If it refuses it for another reason, the whole file is sent. With
+`RUST_LOG=debug` lws-fuse says which it was.
 
 ## When something cannot be saved
 
@@ -144,6 +161,8 @@ is told that it is not allowed to, and the log says why.
 - **Symbolic and hard links, extended attributes, and locks** that other computers would notice.
 - **Dates** that you set. The server has its own.
 - **The free space.** A very large one is shown, as the server does not say.
+- **On Windows, changes through mapped memory that surely arrive.** If such a file was changed before in the same mount, they
+  can end up in `.lws/recovery` instead. Few programs write that way.
 
 Some servers store RDF, such as `.ttl` files, as data rather than as text. What you read back then says the same, but
 is written differently, and something that is not valid is refused.

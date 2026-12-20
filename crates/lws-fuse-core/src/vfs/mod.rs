@@ -1,6 +1,7 @@
 //! A storage as a filesystem: what the adapters serve to the operating system.
 
 mod backups;
+mod changes;
 mod files;
 mod journal;
 mod media_type;
