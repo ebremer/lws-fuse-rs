@@ -8,6 +8,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use tempfile::TempPath;
 
@@ -15,6 +16,11 @@ use tempfile::TempPath;
 mod windows;
 #[cfg(windows)]
 pub use windows::{access_rules, current_user};
+
+/// How often to try to replace a file that somebody else has open, and how long to wait before each attempt
+/// but the first.
+const ATTEMPTS: usize = 100;
+const PAUSE: Duration = Duration::from_millis(20);
 
 /// Creates `directory`, and those above it that are missing. One that exists is left as it is.
 pub fn create_dir_all(directory: &Path) -> io::Result<()> {
@@ -71,7 +77,20 @@ pub fn write_new(path: &Path, content: &[u8]) -> io::Result<()> {
 pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
     create_dir_all(&directory_of(path))?;
     let complete = written_beside(path, content)?;
+    for _ in 1..ATTEMPTS {
+        match fs::rename(&complete, path) {
+            // On Windows nobody can replace a file that is open, unless whoever has opened it allows that. Virus
+            // scanners look at each new file for a moment.
+            Err(e) if is_in_use(&e, path) => std::thread::sleep(PAUSE),
+            renamed => return renamed,
+        }
+    }
     fs::rename(&complete, path)
+}
+
+/// Whether this may be why the file at `path` cannot be replaced. It may be impossible even to look at it.
+fn is_in_use(error: &io::Error, path: &Path) -> bool {
+    cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied && !path.is_dir()
 }
 
 /// A new file with this content in the directory of `path`, which is deleted once it is not needed any
@@ -240,6 +259,39 @@ mod tests {
         }
         // There is a directory where the file should go.
         replace(directory.path(), b"x").unwrap_err();
+        assert_eq!(names(directory.path()), ["logins"]);
+    }
+
+    /// As virus scanners do with each new file.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_somebody_looks_at_for_a_moment_is_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("logins");
+        replace(&file, b"first").unwrap();
+        let only_to_read = 1;
+        let open = || {
+            File::options()
+                .read(true)
+                .share_mode(only_to_read)
+                .open(&file)
+        };
+        let opened = open().unwrap();
+        let refused = fs::rename(written_beside(&file, b"x").unwrap(), &file);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let looking = std::thread::spawn(move || {
+            std::thread::sleep(5 * PAUSE);
+            drop(opened);
+        });
+        replace(&file, b"second").unwrap();
+        looking.join().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"second");
+
+        // But there is an end to that.
+        let _open = open().unwrap();
+        replace(&file, b"third").unwrap_err();
+        assert_eq!(fs::read(&file).unwrap(), b"second");
         assert_eq!(names(directory.path()), ["logins"]);
     }
 
