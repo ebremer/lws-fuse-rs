@@ -76,8 +76,8 @@ To copy and delete is what LWS leaves for a new name. It takes time for large fi
 the copy is complete, and if it is still the version that was copied.
 
 A directory is copied with everything in it, if that is not more than 1000 files and directories. With more, `mv` on
-Linux copies them one by one itself, without their links. On Windows the rename fails: create the new directory, and
-move the files there.
+Linux copies them one by one itself, without their links, and only the first 1000 are checked for access rules (see
+below). On Windows the rename fails: create the new directory, and move the files there.
 
 The links that a file or directory has on the server (in its linkset), to a licence or an author for example, go with
 it to the new name:
@@ -86,9 +86,8 @@ it to the new name:
 - A file that is replaced keeps its links, and gets those of the one that takes its place.
 - If the server does not take some, they are saved in `.lws/recovery`, and lws-fuse says so.
 
-**Lost with the old name** are the description of a file (RDF that the server keeps beside it), and access rules that
-are only for this file. So if you have kept others from reading it, check that again after you have renamed it. Programs
-that copy a file themselves, such as `cp` and the Explorer, only copy what is in it, and not its links either.
+**Lost with the old name** is the description of a file (RDF that the server keeps beside it). Programs that copy a file
+themselves, such as `cp` and the Explorer, only copy what is in it, and neither its links nor its access rules.
 
 A server that can move things to another directory does it in one step, however much is in it. Nothing is lost then.
 
@@ -105,6 +104,24 @@ goes on in the background, and looks as if it were done:
   copy may be, too.
 
 On Linux a program waits until its rename is done. Meanwhile only new files in the same directory have to wait.
+
+### What has access rules of its own
+
+On some servers, those with Web Access Control, a single file or directory can have rules of its own: only you may read
+it, say. A copy would not have them. The rules of the directory that it is in would apply, and others might be able to
+read it. So **lws-fuse does not rename what has rules of its own,** nor a directory with such a thing in it. The program
+is told that it is not allowed to, and the log says why.
+
+- To rename it all the same, mount with `--lose-access-rules`, and give it its rules again afterwards.
+- If you may not see the rules of something, lws-fuse cannot know whether it has any of its own. It is renamed then, and
+  the log says so once.
+- A file that is replaced keeps its rules. So editors can save it, even those that write a new file first and then give
+  it the name of the old one. Only until then that new file has the rules of the directory.
+- Some programs copy what they are not allowed to rename, and delete the original. If there is something at the new name
+  by then, lws-fuse refuses that, too, but only once: if you delete it again, it is gone. So vim can save such a file,
+  which keeps its rules. The copy that it makes has those of the directory, as long as it is there.
+- A program that insists on renaming the old file to a backup cannot save it. It gets an error, and the file stays as it
+  was.
 
 ## What there is not
 

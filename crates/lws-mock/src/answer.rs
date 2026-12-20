@@ -21,7 +21,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::{Map, Value, json};
 
 use crate::links::linkset_of;
-use crate::{Failure, PutCreates, Resource, Settings, State, lock};
+use crate::{AccessRules, Failure, PutCreates, Resource, Settings, State, lock};
 
 pub const LWS: &str = "https://www.w3.org/ns/lws#";
 const DCTERMS: &str = "http://purl.org/dc/terms/";
@@ -256,6 +256,14 @@ impl State {
         if let Some(resource) = linkset_of(path).filter(|p| self.resources.contains_key(*p)) {
             return self.linkset(request, resource, &body, &origin);
         }
+        if let Some(resource) = path
+            .strip_suffix(".acl")
+            .and_then(|p| self.resources.get(p))
+        {
+            if self.settings.access_rules != AccessRules::None {
+                return self.rules(request, resource);
+            }
+        }
         if !self.resources.contains_key(path) {
             if let Some(present) = self.renamed.get(path) {
                 return Answer::status(301).header(LOCATION, present);
@@ -276,6 +284,18 @@ impl State {
         } else {
             let answer = resource.describe(Answer::status(200), path, &self.settings, &origin);
             resource.content(answer, text(request, RANGE), &self.settings)
+        }
+    }
+
+    /// Serves the access rules of a resource, if it has any of its own.
+    fn rules(&self, request: &Parts, resource: &Resource) -> Answer {
+        match self.settings.rules_status {
+            _ if !matches!(request.method, Method::GET | Method::HEAD) => Answer::status(405),
+            Some(status) => Answer::status(status),
+            None if !resource.own_rules => Answer::status(404),
+            None => Answer::status(200)
+                .header(CONTENT_TYPE, "text/turtle")
+                .body("# Who may do what\n"),
         }
     }
 
@@ -351,6 +371,7 @@ impl State {
             version: self.versions,
             links_version: self.versions,
             links: Vec::new(),
+            own_rules: false,
             modified: SystemTime::now(),
         };
         let mut answer = resource.describe(Answer::status(201), id, &self.settings, origin);
@@ -597,6 +618,15 @@ impl Resource {
         }
         if let Some(relation) = settings.own_relation {
             answer = answer.header(LINK, format!(r#"<{path}.own>; rel="{relation}""#));
+        }
+        let shows_rules = match settings.access_rules {
+            AccessRules::None => false,
+            AccessRules::Linked => true,
+            AccessRules::LinkedIfAny => self.own_rules,
+        };
+        if shows_rules {
+            let origin = settings.rules_origin.as_deref().unwrap_or_default();
+            answer = answer.header(LINK, format!(r#"<{origin}{path}.acl>; rel="acl""#));
         }
         match &self.parent {
             Some(parent) => answer.header(LINK, format!(r#"<{parent}>; rel="up""#)),

@@ -701,8 +701,11 @@ impl Vfs {
 
     /// Deletes the file at `path`. Those who have it open can go on using what they changed, but that
     /// is not uploaded any more.
+    ///
+    /// # Errors
+    /// Those of [`check_kept`](Self::check_kept).
     pub async fn remove_file(&self, path: &StoragePath) -> Result<()> {
-        self.renames.shown_ended(path).await;
+        self.check_kept(path).await?;
         let open = self.files().get(path).cloned();
         let Some(open) = open else {
             self.storage.delete(path, false).await?;

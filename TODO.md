@@ -492,10 +492,25 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 - [ ] **Renamed files lose their description** (`describedby`, RDF that clients write), and everything in a renamed
   directory does, too. Nothing in the headers says whether there is one, so each file would cost a request more. And
   what it says about the old URL has to be about the new one.
-- [ ] **Renamed files lose access rules of their own,** and have those of their directory then. So others may be able to
-  read what they could not read before. LWS does not say how access rules are read or written: `lws-server` has `.acl`
-  resources, if it is set up for them. At least warn if the original has some. Its `rel="acl"` link does not tell: it
-  is always there, and leads to a `404` if there are none.
+- [x] **Renamed files lose access rules of their own,** and have those of their directory then, so that others may be able
+  to read what they could not read before. *Now they are not renamed, nor is a directory with such a thing in it
+  (`storage/rules.rs`), unless the user wants that (`--lose-access-rules`). Then it is only logged.*
+  - *LWS does not say how access rules are read. On servers with Web Access Control a `rel="acl"` link leads to them. It is
+    always there, and leads to a `404` if there are none. So that has to be asked for.*
+  - *It is found out before anything is copied, which costs two requests for each file, and one for each directory. On
+    servers without such links it costs none. If a server only shows the link where there are rules, it is seen when the
+    file is read, and before it is uploaded.*
+  - *If the user may not see the rules, it is renamed, and that is logged once. Otherwise those who may write in somebody
+    else's directory could not rename anything there.*
+  - *What the server moves keeps its rules, and what is replaced, too.*
+  - *Programs such as vim copy what they may not rename, and delete the original. So if there is something at the new path
+    by then, deleting it is refused once. vim does not mind, and writes to the file that is still there.*
+  - *The tests guard this: of 48 deliberate breakages, 40 were caught at first, and 7 after more tests were added. The
+    last one showed a comparison that was not needed. Checked on 2026-12-20 with `lws-server` and its access rules, on
+    Windows and Linux: renaming, moving, two vims, `sed -i`, Python, PowerShell and `File.Replace`.*
+- [ ] **Copy access rules, instead of refusing to rename.** The server can send them as N-Triples, in which the old URLs are
+  easy to find. To expose nothing, the copy has to be created empty, then get the rules, and only then the content.
+  Nothing in LWS says that a server takes them like that, so it would only be for Web Access Control.
 - [x] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. *What is created, replaced, deleted or moved here is now changed in the listing that is
   kept for 2 s, too, so that it need not be read again for that. Only the size is asked

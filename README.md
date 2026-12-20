@@ -48,6 +48,8 @@ The first opens your browser to log in. The second uses a key of your own, which
 - **The server has the last word on names.** Some keep the one you give. Others can call a new file something else.
 - **A new name means a copy.** LWS cannot rename, so the file is copied and the original deleted. To another folder
   under the same name, the server can move it at once, if it offers that.
+- **What has access rules of its own keeps its name,** as a copy would not have them, unless you
+  [want to lose them](docs/using-it.md#what-has-access-rules-of-its-own).
 - **There are no permissions, links or locks.** What you may do is up to the server.
 
 [Using it](docs/using-it.md) explains this and more, and what to do when something does not work.

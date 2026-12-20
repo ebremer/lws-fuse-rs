@@ -12,6 +12,7 @@ mod moving;
 mod navigation;
 mod read;
 mod request;
+mod rules;
 mod write;
 
 use std::sync::Arc;
@@ -28,7 +29,8 @@ pub use links::Linked;
 pub(crate) use links::{UserLink, to_linkset};
 pub use listing::Member;
 pub use navigation::Listing;
-pub use read::{Download, RangeRead};
+pub use read::{Download, RangeRead, Version};
+pub(crate) use rules::Rules;
 pub(crate) use write::New;
 pub use write::{Expected, Stored};
 
@@ -98,6 +100,8 @@ pub struct Storage {
     reported: AtomicBool,
     /// The server wants to be told which version a change replaces.
     asks_for_versions: AtomicBool,
+    /// The server has said where the access rules of something are.
+    shows_rules: AtomicBool,
     /// The server may create with `PUT`.
     chances: creating::Chances,
     /// The root of the mount, exactly as the server or the user named it.
@@ -165,6 +169,7 @@ impl Storage {
             authenticator,
             reported: AtomicBool::new(false),
             asks_for_versions: AtomicBool::new(false),
+            shows_rules: AtomicBool::new(false),
             chances: creating::Chances::default(),
             root,
             options,

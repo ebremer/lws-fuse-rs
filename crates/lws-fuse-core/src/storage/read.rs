@@ -36,6 +36,19 @@ pub struct Download {
     pub modified: Option<SystemTime>,
     /// What may have been linked to it.
     pub linked: Option<Linked>,
+    /// Where its access rules are, if it has any of its own.
+    pub rules: Option<Url>,
+}
+
+/// What a file is at the moment, and what belongs to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// Its `ETag`, if the server says.
+    pub etag: Option<String>,
+    /// What may have been linked to it.
+    pub linked: Option<Linked>,
+    /// Where its access rules are, if it has any of its own.
+    pub rules: Option<Url>,
 }
 
 /// One answer to a range request.
@@ -90,11 +103,14 @@ impl Storage {
         Ok(self.headers_of(path).await?.etag)
     }
 
-    /// The `ETag` of the file at `path` now, and what may have been linked to it.
-    pub async fn version(&self, path: &StoragePath) -> Result<(Option<String>, Option<Linked>)> {
+    /// What the file at `path` is now, without its content.
+    pub async fn version(&self, path: &StoragePath) -> Result<Version> {
         let found = self.headers_of(path).await?;
-        let linked = Linked::from_headers(&found);
-        Ok((found.etag, linked))
+        Ok(Version {
+            linked: Linked::from_headers(&found),
+            rules: self.rules_link(&found),
+            etag: found.etag,
+        })
     }
 
     async fn headers_of(&self, path: &StoragePath) -> Result<ResourceMetadata> {
@@ -238,6 +254,7 @@ impl Storage {
         Ok(Download {
             length,
             linked: Linked::from_headers(&found),
+            rules: self.rules_link(&found),
             modified: found.last_modified_time(),
             etag: found.etag,
             media_type: found.content_type,

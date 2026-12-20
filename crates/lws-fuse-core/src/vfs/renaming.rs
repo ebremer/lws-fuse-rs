@@ -8,16 +8,20 @@
 //! The copy is also given the links that clients have made to the original. Those that the server does not
 //! take end up in the recovery directory.
 //!
+//! Access rules that only the original has are not copied, so it is not renamed if it has any, unless the user
+//! wants that.
+//!
 //! That takes time, and for some systems too much: see [`Vfs::rename_within`].
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use tokio::sync::{MutexGuard, oneshot};
+use lws_client::Url;
+use tokio::sync::{MutexGuard as AsyncGuard, oneshot};
 use tokio::task::JoinError;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -27,7 +31,7 @@ use super::journal::LocalFile;
 use super::open_file::{OpenFile, State};
 use super::renames::Rename;
 use super::{OpenFiles, Vfs, media_type, recovery};
-use crate::storage::{Expected, Linked, New, Stored, UserLink, to_linkset};
+use crate::storage::{Expected, Linked, New, Rules, Stored, UserLink, Version, to_linkset};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// A directory with more in it than this is not copied here. A program that is told so can do it itself,
@@ -48,6 +52,8 @@ struct Original {
     changes: Option<u64>,
     /// What may have been linked to it.
     linked: Option<Linked>,
+    /// Where its access rules are, if it has any of its own.
+    rules: Option<Url>,
 }
 
 /// A file of which there is a copy now.
@@ -67,6 +73,19 @@ struct Item {
     directory: bool,
 }
 
+/// What the server lists in a directory, and in those below it.
+#[derive(Default)]
+struct Inside {
+    /// Each directory comes before what is in it.
+    items: Vec<Item>,
+    /// The directories that may have links, with the uppermost one.
+    linked: Vec<(StoragePath, Linked)>,
+    /// Where the access rules of the directories are that may have any, with the uppermost one.
+    rules: Vec<(StoragePath, Url)>,
+    /// There is more than that, and too much to be copied here.
+    has_more: bool,
+}
+
 /// Where each directory is after it was copied, or each file, too.
 type Places = HashMap<StoragePath, StoragePath>;
 
@@ -83,6 +102,7 @@ impl Vfs {
     /// - [`ErrorKind::IsDirectory`], [`ErrorKind::NotDirectory`] and [`ErrorKind::NotEmpty`] if it
     ///   cannot be;
     /// - [`ErrorKind::Invalid`] if `to` is in the directory `from`;
+    /// - [`ErrorKind::Forbidden`] if access rules [would be lost](super::Options::lose_rules);
     /// - [`ErrorKind::CrossesDevices`] if the directory would have to be copied, but has too much in it.
     pub async fn rename(
         &self,
@@ -159,6 +179,7 @@ impl Vfs {
 
     async fn rename_now(&self, rename: &Rename, replace: bool) -> Result<StoragePath> {
         let (from, to) = (&rename.from, &rename.to);
+        self.refused().remove(from);
         let directory = self.look_at(from).await?.directory;
         if from == to {
             return Ok(to.clone());
@@ -255,8 +276,17 @@ impl Vfs {
         replace: bool,
     ) -> Result<StoragePath> {
         let to = &rename.to;
+        // Before a large file is transferred for nothing.
+        let checked = self.storage.shows_rules();
+        if checked {
+            let file = (from.clone(), None);
+            self.check_rules(rename, vec![file]).await?;
+        }
         let original = self.persist(rename, |_| self.original(from));
         let original = original.await?.ok_or_else(|| not_found(from))?;
+        if !checked {
+            self.check_rules_of(rename, from, &original).await?;
+        }
         let replaced = if replace {
             let replaced = self.persist(rename, |_| self.storage.stat(to));
             replaced.await?.and_then(|found| found.media_type)
@@ -384,10 +414,28 @@ impl Vfs {
         }
 
         let inside = self.persist(rename, |_| self.everything_in(from));
-        let (inside, linked) = inside.await?;
+        let Inside {
+            items: inside,
+            linked,
+            rules,
+            has_more,
+        } = inside.await?;
+        let checked = self.storage.shows_rules();
+        if checked {
+            let directories = rules.into_iter().map(|(path, link)| (path, Some(link)));
+            let files = inside.iter().filter(|item| !item.directory);
+            let files = files.map(|item| (item.path.clone(), None));
+            let all = directories.chain(files).collect();
+            self.check_rules(rename, all).await?;
+        }
+        if has_more {
+            info!("{from} has too much in it to be copied here; the program has to do that");
+            let message = format!("{from} has more than {MOST_ENTRIES} entries");
+            return Err(Error::new(ErrorKind::CrossesDevices, message));
+        }
         let mut created = Vec::new();
         let copied = async {
-            let copied = self.copy_tree(rename, replace, &inside, &mut created);
+            let copied = self.copy_tree(rename, replace, checked, &inside, &mut created);
             let (copied, places) = copied.await?;
             self.copy_links_of_tree(rename, replace, linked, &copied, &places)
                 .await?;
@@ -431,11 +479,123 @@ impl Vfs {
         .await
     }
 
-    /// Copies a directory with everything `inside`. What that creates is added to `created`.
+    /// Checks that nothing of this has access rules that would be lost, or only says so if the user wants to
+    /// rename it all the same. Where the rules are is found out if that is not known yet.
+    async fn check_rules(
+        &self,
+        rename: &Rename,
+        all: Vec<(StoragePath, Option<Url>)>,
+    ) -> Result<()> {
+        let (from, to) = (&rename.from, &rename.to);
+        let looks = all.into_iter().map(|(path, link)| async move {
+            let link = match link {
+                Some(link) => Some(link),
+                None => {
+                    self.persist(rename, |_| self.storage.rules_of(&path))
+                        .await?
+                }
+            };
+            let rules = match link {
+                Some(link) => {
+                    self.persist(rename, |_| self.storage.rules_at(&link))
+                        .await?
+                }
+                None => Rules::Inherited,
+            };
+            Ok((path, rules))
+        });
+        let found: Result<Vec<_>> = several(looks.collect()).await.into_iter().collect();
+        let mut found = found?;
+        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        let with = |wanted| {
+            let those = found.iter().filter(move |(_, rules)| *rules == wanted);
+            those.map(|(path, _)| path)
+        };
+        if let Some(first) = with(Rules::Own).next() {
+            let have = match with(Rules::Own).count() {
+                1 => format!("{first} has access rules of its own"),
+                n => format!(
+                    "{first} and {} more in {from} have access rules of their own",
+                    n - 1
+                ),
+            };
+            if !self.options.lose_rules {
+                let message = format!(
+                    "{have}, which would be lost if {from} were renamed to {to} (see --lose-access-rules)"
+                );
+                self.refused().insert(from.clone(), to.clone());
+                if !rename.is_shown() {
+                    warn!("{message}"); // the program is only told that it is not allowed to
+                }
+                return Err(Error::new(ErrorKind::Forbidden, message));
+            }
+            warn!("{have}, which are lost, as {from} is renamed to {to}");
+        }
+        if let Some(path) = with(Rules::Hidden).next() {
+            if !self.rules_hidden.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "You may not see the access rules of {path}. If it has any of its own, they are lost now that \
+                     {from} is renamed to {to}. The same goes for everything else whose rules you may not see"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// What was not renamed for its access rules is not to lose them in another way. Some programs, such as vim,
+    /// copy what they are not allowed to rename, and then delete the original. So it cannot be deleted once
+    /// there is something at the path that it was to have. The second attempt is up to the user.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Forbidden`] if the file or directory at `path` is to stay for that reason.
+    pub async fn check_kept(&self, path: &StoragePath) -> Result<()> {
+        self.renames.shown_ended(path).await;
+        let concerned = {
+            let refused = self.refused();
+            let mut refused = refused.iter();
+            let concerned = refused.find(|(from, _)| from.contains(path));
+            concerned.map(|(from, to)| (from.clone(), to.clone()))
+        };
+        let Some((from, to)) = concerned else {
+            return Ok(());
+        };
+        if matches!(self.find(&to).await, Ok(None)) {
+            return Ok(());
+        }
+        self.refused().remove(&from);
+        let message = format!(
+            "{path} is not deleted: it looks as if a program has copied {from} to {to}, where it does not have \
+             its access rules. Delete it once more if it is to go all the same"
+        );
+        warn!("{message}");
+        Err(Error::new(ErrorKind::Forbidden, message))
+    }
+
+    fn refused(&self) -> MutexGuard<'_, HashMap<StoragePath, StoragePath>> {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The same for a file that has been read, of which nobody could know before that it may have some.
+    async fn check_rules_of(
+        &self,
+        rename: &Rename,
+        path: &StoragePath,
+        original: &Original,
+    ) -> Result<()> {
+        let Some(link) = original.rules.clone() else {
+            return Ok(());
+        };
+        self.check_rules(rename, vec![(path.clone(), Some(link))])
+            .await
+    }
+
+    /// Copies a directory with everything `inside`. What that creates is added to `created`. If it is not
+    /// `checked` yet whether the files have access rules of their own, that is done.
     async fn copy_tree(
         &self,
         rename: &Rename,
         replace: bool,
+        checked: bool,
         inside: &[Item],
         created: &mut Vec<Item>,
     ) -> Result<(Vec<Copied>, Places)> {
@@ -467,7 +627,7 @@ impl Vfs {
                     return Ok(None);
                 }
                 let copied = match place {
-                    Ok(place) => self.copy_into(rename, &item.path, &place).await,
+                    Ok(place) => self.copy_into(rename, &item.path, &place, checked).await,
                     Err(e) => Err(e),
                 };
                 copied.inspect_err(|_| failed.store(true, Ordering::Relaxed))
@@ -493,11 +653,15 @@ impl Vfs {
         rename: &Rename,
         from: &StoragePath,
         to: &StoragePath,
+        checked: bool,
     ) -> Result<Option<Copied>> {
         let original = self.persist(rename, |_| self.original(from));
         let Some(original) = original.await? else {
             return Ok(None);
         };
+        if !checked {
+            self.check_rules_of(rename, from, &original).await?;
+        }
         let media_type = media_type_after(from, to, original.media_type.as_deref(), None);
         let stored = self.put_copy(rename, to, &original, &media_type, None);
         let stored = stored.await?;
@@ -739,14 +903,16 @@ impl Vfs {
         let copy = open.and_then(|open| open.state().snapshot());
         if let Some(copy) = copy {
             if let Expected::Version(version) = copy.expected {
-                let found = self.storage.version(path).await.unwrap_or_default();
-                if found.0.as_ref() == Some(&version) {
+                let found = self.storage.version(path).await.ok();
+                let is_current = |now: &Version| now.etag.as_ref() == Some(&version);
+                if let Some(now) = found.filter(is_current) {
                     return Ok(Some(Original {
                         file: copy.file,
                         media_type: copy.media_type,
                         version: Some(version),
                         changes: Some(copy.changes),
-                        linked: found.1,
+                        linked: now.linked,
+                        rules: now.rules,
                     }));
                 }
             }
@@ -759,38 +925,35 @@ impl Vfs {
             version: found.etag,
             changes: None,
             linked: found.linked,
+            rules: found.rules,
         }))
     }
 
-    /// Everything in the directory at `path` that the server lists, each directory before what is in it. And
-    /// those of the directories, this one too, that may have links.
-    async fn everything_in(
-        &self,
-        path: &StoragePath,
-    ) -> Result<(Vec<Item>, Vec<(StoragePath, Linked)>)> {
-        let (mut found, mut linked) = (Vec::new(), Vec::new());
+    /// Everything in the directory at `path` that the server lists, as far as it can be copied here.
+    async fn everything_in(&self, path: &StoragePath) -> Result<Inside> {
+        let mut found = Inside::default();
         let mut next = vec![path.clone()];
         while let Some(directory) = next.pop() {
             let listing = self.storage.list(&directory).await?;
-            linked.extend(listing.linked().map(|l| (directory.clone(), l.clone())));
+            let linked = listing.linked().map(|l| (directory.clone(), l.clone()));
+            found.linked.extend(linked);
+            let rules = listing.rules().map(|r| (directory.clone(), r.clone()));
+            found.rules.extend(rules);
             for member in listing.members() {
-                if found.len() == MOST_ENTRIES {
-                    info!(
-                        "{path} has too much in it to be copied here; the program has to do that"
-                    );
-                    let message = format!("{path} has more than {MOST_ENTRIES} entries");
-                    return Err(Error::new(ErrorKind::CrossesDevices, message));
+                if found.items.len() == MOST_ENTRIES {
+                    found.has_more = true;
+                    return Ok(found);
                 }
                 let path = directory.child(&member.name)?;
                 if member.directory {
-                    found.push(Item::directory(&path));
+                    found.items.push(Item::directory(&path));
                     next.push(path);
                 } else {
-                    found.push(Item::file(&path));
+                    found.items.push(Item::file(&path));
                 }
             }
         }
-        Ok((found, linked))
+        Ok(found)
     }
 
     /// Whether a file was created here, and the server has never got it.
@@ -928,7 +1091,7 @@ async fn several<W: Future>(work: Vec<W>) -> Vec<W::Output> {
 }
 
 /// Waits for an upload of the file that is under way. There is no other until the result is dropped.
-async fn uploads_paused(open: Option<&Arc<OpenFile>>) -> Option<MutexGuard<'_, ()>> {
+async fn uploads_paused(open: Option<&Arc<OpenFile>>) -> Option<AsyncGuard<'_, ()>> {
     match open {
         Some(open) => Some(open.uploading.lock().await),
         None => None,

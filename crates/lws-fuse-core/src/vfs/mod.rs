@@ -12,6 +12,7 @@ mod restoring;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -83,6 +84,9 @@ pub struct Options {
     /// How long to wait after a failed upload before trying again; twice that after the next failure,
     /// and so on.
     pub retry_delay: Duration,
+    /// Rename what has access rules of its own, too, although its copy does not have them. Otherwise that is
+    /// refused.
+    pub lose_rules: bool,
 }
 
 impl Default for Options {
@@ -95,6 +99,7 @@ impl Default for Options {
             started: None,
             empty_delay: Duration::from_secs(2),
             retry_delay: Duration::from_secs(30),
+            lose_rules: false,
         }
     }
 }
@@ -115,6 +120,10 @@ pub struct Vfs {
     renames: Renames,
     /// Set when the filesystem is shut down.
     ending: watch::Sender<bool>,
+    /// It was reported that this user may not see the access rules of something.
+    rules_hidden: AtomicBool,
+    /// What was not renamed, as it would have lost access rules, with the path that it was to have.
+    refused: Mutex<HashMap<StoragePath, StoragePath>>,
     /// The directory for the local copies.
     spool: Arc<Spool>,
     /// Itself, for what it does later.
@@ -137,6 +146,8 @@ impl Vfs {
             files: Mutex::default(),
             renames: Renames::default(),
             ending: watch::Sender::new(false),
+            rules_hidden: AtomicBool::new(false),
+            refused: Mutex::default(),
             spool,
             me: me.clone(),
         }))
@@ -335,11 +346,13 @@ impl Vfs {
     }
 
     /// Deletes the directory at `path`, which has to be empty.
+    ///
+    /// # Errors
+    /// Those of [`check_empty`](Self::check_empty).
     pub async fn remove_dir(&self, path: &StoragePath) -> Result<()> {
-        self.renames.shown_ended(path).await;
         // The server has to refuse this if there is something in it. But if it did not, that would be
         // lost.
-        self.check_empty_now(path).await?;
+        self.check_empty(path).await?;
         self.storage.delete(path, true).await?;
         self.forget(path);
         Ok(())
@@ -348,10 +361,12 @@ impl Vfs {
     /// Checks that a directory is empty, as it has to be to be deleted.
     ///
     /// # Errors
-    /// [`ErrorKind::NotEmpty`] if it is not. A file counts that has not been uploaded yet.
+    /// [`ErrorKind::NotEmpty`] if it is not. A file counts that has not been uploaded yet. And those of
+    /// [`check_kept`](Self::check_kept).
     pub async fn check_empty(&self, path: &StoragePath) -> Result<()> {
         self.renames.shown_ended(path).await;
-        self.check_empty_now(path).await
+        self.check_empty_now(path).await?;
+        self.check_kept(path).await
     }
 
     async fn check_empty_now(&self, path: &StoragePath) -> Result<()> {

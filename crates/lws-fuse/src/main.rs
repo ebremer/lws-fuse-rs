@@ -41,6 +41,10 @@ struct Mount {
     /// elsewhere, a directory, which is created if it is missing
     #[arg(default_value = adapter::DEFAULT_MOUNT_POINT)]
     mount_point: String,
+    /// Rename files and directories that have access rules of their own on the server, too. They lose those:
+    /// the rules of the directory apply then, so that others may be able to read them
+    #[arg(long)]
+    lose_access_rules: bool,
     #[command(flatten)]
     sign_in: SignIn,
 }
@@ -78,6 +82,7 @@ fn mount(options: &Mount) -> Result<(), Box<dyn Error>> {
     let root = storage.root().clone();
     let kept = vfs::Options {
         started: adapter::uptime().and_then(|uptime| SystemTime::now().checked_sub(uptime)),
+        lose_rules: options.lose_access_rules,
         ..vfs::Options::default()
     };
     let recovery = kept.recovery.clone();

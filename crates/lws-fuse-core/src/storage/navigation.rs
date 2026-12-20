@@ -30,12 +30,19 @@ pub struct Listing {
     hides_some: bool,
     /// What may have been linked to the directory itself.
     linked: Option<Linked>,
+    /// Where the access rules of the directory itself are, if it has any of its own.
+    rules: Option<Url>,
 }
 
 impl Listing {
     /// What may have been linked to the directory itself.
     pub fn linked(&self) -> Option<&Linked> {
         self.linked.as_ref()
+    }
+
+    /// Where the access rules of the directory itself are, if it has any of its own.
+    pub fn rules(&self) -> Option<&Url> {
+        self.rules.as_ref()
     }
 
     /// The member with this name.
@@ -246,6 +253,7 @@ impl Storage {
                 .inspect_err(|e| self.forget_if_missing(path, e))?;
             if read.is_empty() {
                 listing.linked = Linked::from_headers(&page);
+                listing.rules = self.rules_link(&page);
             }
             read.insert(url);
             for member in listing::parse(&page, &body)? {

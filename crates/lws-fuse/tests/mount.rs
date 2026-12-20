@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use common::{Mounted, PATIENCE, lws_fuse, pattern, requested};
-use lws_mock::{Failure, MockServer, PutCreates, ROOT};
+use lws_mock::{AccessRules, Failure, MockServer, PutCreates, ROOT};
 
 /// How a `:` is shown, which Windows does not allow in a name.
 const COLON: char = if cfg!(windows) { '\u{f03a}' } else { ':' };
@@ -314,6 +314,60 @@ async fn files_and_directories_are_renamed() {
     assert_eq!(refused("b.txt", "c.txt"), ErrorKind::PermissionDenied);
     assert_eq!(names(""), ["b.txt", "e", "empty"]);
     assert_eq!(read("b.txt"), "second");
+}
+
+/// Programs are told that they may not, and the log says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_has_access_rules_of_its_own_is_only_renamed_if_the_user_wants_to_lose_them() {
+    let server = MockServer::start().await;
+    server.set(|s| s.access_rules = AccessRules::Linked);
+    server.put_file("/alice/private.txt", "mine");
+    server.put_file("/alice/folder/private.txt", "mine");
+    server.add_rules("/alice/private.txt");
+    server.add_rules("/alice/folder/private.txt");
+    let names = [("private.txt", "other.txt"), ("folder", "other")];
+    {
+        let mut mounted = Mounted::new(&server.root(), &[]);
+        for (from, to) in names {
+            let renamed = std::fs::rename(mounted.path(from), mounted.path(to));
+            let refused = renamed.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::PermissionDenied, "{from}");
+            assert!(mounted.path(from).exists() && !mounted.path(to).exists());
+        }
+        // A program that copies it then, and wants to delete the original, does not get that far at once.
+        std::fs::copy(mounted.path("private.txt"), mounted.path("other.txt")).unwrap();
+        let refused = std::fs::remove_file(mounted.path("private.txt")).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        assert!(server.has_rules("/alice/private.txt"));
+        mounted.logs("/private.txt is not deleted");
+        std::fs::remove_file(mounted.path("other.txt")).unwrap();
+        mounted.logs("/private.txt has access rules of its own, which would be lost");
+        mounted.logs("/folder/private.txt has access rules of its own, which would be lost");
+        assert_eq!(server.created(), ["/alice/other.txt"], "by the program");
+    }
+    let mut mounted = Mounted::new(&server.root(), &["--lose-access-rules".as_ref()]);
+    for (from, to) in names {
+        std::fs::rename(mounted.path(from), mounted.path(to)).unwrap();
+        assert!(!mounted.path(from).exists());
+    }
+    mounted.logs("/private.txt has access rules of its own, which are lost");
+    let read = |name: &str| std::fs::read_to_string(mounted.path(name)).unwrap();
+    assert_eq!(read("other.txt"), "mine");
+    assert_eq!(read("other/private.txt"), "mine");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_has_access_rules_that_the_user_may_not_see_is_said_once() {
+    let server = MockServer::start().await;
+    server.set(|s| (s.access_rules, s.rules_status) = (AccessRules::Linked, Some(403)));
+    server.put_file("/alice/a", "a");
+    server.put_file("/alice/b", "b");
+    let mut mounted = Mounted::new(&server.root(), &[]);
+    for (from, to) in [("a", "c"), ("b", "d")] {
+        std::fs::rename(mounted.path(from), mounted.path(to)).unwrap();
+    }
+    let log = mounted.logs("You may not see the access rules of /a.");
+    assert_eq!(log.matches("You may not see").count(), 1, "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

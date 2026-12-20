@@ -10,6 +10,8 @@
 //!   members; both honor `If-Match`;
 //! - `<resource>.meta` is the linkset of a resource. Where the server lets clients move resources, a
 //!   JSON Patch of its `up` link does that;
+//! - `<resource>.acl` has the access rules of a resource, if it has any of its own, where the server has
+//!   [such](AccessRules) at all;
 //! - `/storage` is the storage description, whose `StorageRoot` is `/alice/`.
 //!
 //! [`Settings`] make it behave like other servers, and [`Failure`]s make it fail. With
@@ -68,6 +70,12 @@ pub struct Settings {
     /// As in the drafts before that: nothing has a description, and the links that clients have made are only
     /// in the linksets, and not in the headers.
     pub links_apart: bool,
+    /// What it says about access rules. They are only there to be looked at: everybody may do everything.
+    pub access_rules: AccessRules,
+    /// The origin in the links to access rules.
+    pub rules_origin: Option<String>,
+    /// Answer every request for access rules with this status.
+    pub rules_status: Option<u16>,
     /// Everything has a link with this relation, which only the server may change.
     pub own_relation: Option<&'static str>,
     /// Keep only the links about a resource itself, and only where they lead, without saying so.
@@ -168,6 +176,9 @@ impl Default for Settings {
             earlier_draft_media: false,
             user_defined_links: false,
             links_apart: false,
+            access_rules: AccessRules::None,
+            rules_origin: None,
+            rules_status: None,
             own_relation: None,
             simple_links: false,
             linkset_status: None,
@@ -225,6 +236,17 @@ pub enum PutCreates {
     OnlyFiles,
 }
 
+/// What the server says about access rules, of which LWS says nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessRules {
+    /// It has no such thing.
+    None,
+    /// Everything has a link to where its own are, whether there are any or not, as with Web Access Control.
+    Linked,
+    /// Only what has some of its own has such a link.
+    LinkedIfAny,
+}
+
 /// How a request fails, instead of being answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -255,6 +277,8 @@ struct Resource {
     links_version: u64,
     /// The links that clients have made.
     links: Vec<UserLink>,
+    /// It has access rules of its own.
+    own_rules: bool,
     modified: SystemTime,
 }
 
@@ -380,6 +404,7 @@ impl MockServer {
             version: state.versions,
             links_version: state.versions,
             links: Vec::new(),
+            own_rules: false,
             modified: UNIX_EPOCH + NEW_YEAR,
         };
         state.resources.insert(path.to_owned(), resource);
@@ -396,6 +421,28 @@ impl MockServer {
             relation: relation.to_owned(),
             target,
         });
+    }
+
+    /// Gives the resource at `path` access rules of its own.
+    pub fn add_rules(&self, path: &str) {
+        self.have_rules(path, true);
+    }
+
+    /// Takes its own access rules from the resource at `path`.
+    pub fn remove_rules(&self, path: &str) {
+        self.have_rules(path, false);
+    }
+
+    fn have_rules(&self, path: &str, own_rules: bool) {
+        let mut state = self.state();
+        let resource = state.resources.get_mut(path).expect("a resource");
+        resource.own_rules = own_rules;
+    }
+
+    /// Whether there is a resource at `path` with access rules of its own.
+    pub fn has_rules(&self, path: &str) -> bool {
+        let state = self.state();
+        state.resources.get(path).is_some_and(|r| r.own_rules)
     }
 
     /// The links that the resource at `path` has from clients, in the form `[about] relation target`, in the

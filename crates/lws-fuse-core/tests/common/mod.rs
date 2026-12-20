@@ -43,15 +43,24 @@ impl Mounted {
     }
 
     pub fn with(server: &MockServer, empty_delay: Duration, retry_delay: Duration) -> Self {
+        Self::but(server, |options| {
+            (options.empty_delay, options.retry_delay) = (empty_delay, retry_delay);
+        })
+    }
+
+    /// As [`of`](Self::of), but for this `change` to the options.
+    pub fn but(server: &MockServer, change: impl FnOnce(&mut Options)) -> Self {
         let local = tempfile::tempdir().unwrap();
         std::fs::create_dir(local.path().join("spool")).unwrap();
-        let options = Options {
+        let mut options = Options {
             spool: local.path().join("spool"),
             recovery: local.path().join("recovery"),
             started: Some(UNIX_EPOCH),
-            empty_delay,
-            retry_delay,
+            empty_delay: MOMENT,
+            retry_delay: LONG,
+            lose_rules: false,
         };
+        change(&mut options);
         Self::at(&server.root(), local, options)
     }
 

@@ -646,6 +646,7 @@ mod tests {
             media_type: None,
             modified: Some(date(2)),
             linked: None,
+            rules: None,
         };
         let file = LocalFile::new(&spool).unwrap();
         loaded.state().load(file, found);

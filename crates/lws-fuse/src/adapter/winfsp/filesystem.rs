@@ -451,7 +451,7 @@ impl FileSystemInterface for FileSystem {
             match open {
                 Open::Directory { .. } if path.is_root() => Err(STATUS_ACCESS_DENIED),
                 Open::Directory { .. } => self.run("delete", &path, self.vfs.check_empty(&path)),
-                Open::File(_) => Ok(()),
+                Open::File(_) => self.run("delete", &path, self.vfs.check_kept(&path)),
             }
         })
     }
