@@ -10,7 +10,7 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
-use super::{Attributes, Storage};
+use super::{Attributes, Linked, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// The bytes of a range.
@@ -34,6 +34,8 @@ pub struct Download {
     pub media_type: Option<String>,
     /// When it was last modified.
     pub modified: Option<SystemTime>,
+    /// What may have been linked to it.
+    pub linked: Option<Linked>,
 }
 
 /// One answer to a range request.
@@ -85,13 +87,23 @@ impl Storage {
 
     /// The `ETag` of the file at `path` now, if the server says.
     pub async fn etag(&self, path: &StoragePath) -> Result<Option<String>> {
+        Ok(self.headers_of(path).await?.etag)
+    }
+
+    /// The `ETag` of the file at `path` now, and what may have been linked to it.
+    pub async fn version(&self, path: &StoragePath) -> Result<(Option<String>, Option<Linked>)> {
+        let found = self.headers_of(path).await?;
+        let linked = Linked::from_headers(&found);
+        Ok((found.etag, linked))
+    }
+
+    async fn headers_of(&self, path: &StoragePath) -> Result<ResourceMetadata> {
         let Some(url) = self.url_of(path).await? else {
             let message = format!("no such file: {path}");
             return Err(Error::new(ErrorKind::NotFound, message));
         };
         let found = self.head(&url).await;
-        let found = found.inspect_err(|e| self.forget_if_missing(path, e))?;
-        Ok(found.etag)
+        found.inspect_err(|e| self.forget_if_missing(path, e))
     }
 
     /// The size of the file at `url`, whose headers are `found`. HTTP lets a server leave out the
@@ -225,6 +237,7 @@ impl Storage {
         let found = response.metadata;
         Ok(Download {
             length,
+            linked: Linked::from_headers(&found),
             modified: found.last_modified_time(),
             etag: found.etag,
             media_type: found.content_type,

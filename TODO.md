@@ -475,8 +475,27 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
     them work now, vim's backups too, and only a name with a `%` is changed; on `lwsd` everything is as before.*
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
-- [ ] **Copies lose the linkset's links** (C-24), and so do renamed files: send them with the creating
-  `POST`.
+- [x] **Copies lose the linkset's links** (C-24), and so do renamed files. *What is renamed keeps the links now that
+  clients have made, with what they are about, their attributes and the types (`storage/links.rs`). Links between
+  things that are renamed together lead to the new places.*
+  - *They are added with a patch of the copy's linkset, not sent with the creating `POST`: a link about a part of a file
+    needs its URL, which is not known by then, and a `PUT` takes none.*
+  - *The original is only deleted after that. If it fails for now, it stays, or is tried again in the background. What
+    the server refuses, or leaves out without saying so, is saved in the recovery directory as a linkset.*
+  - *Without links, a file costs no request more on a server of the draft of 14 December 2026, which has all links in
+    the headers. On others, such as `lwsd`, it costs one.*
+  - *A server can have more links of its own than LWS defines. Those that something new has already are left to it.*
+  - *What programs such as `cp` copy themselves has no links: lws-fuse only sees a new file being written.*
+  - *The tests guard this: of 77 deliberate breakages, 61 were caught at first, and all but one after more tests
+    were added. That one cannot happen: the URLs that it looks up are known by then. Checked on 2026-12-19 with
+    `lws-server` and `lwsd`.*
+- [ ] **Renamed files lose their description** (`describedby`, RDF that clients write), and everything in a renamed
+  directory does, too. Nothing in the headers says whether there is one, so each file would cost a request more. And
+  what it says about the old URL has to be about the new one.
+- [ ] **Renamed files lose access rules of their own,** and have those of their directory then. So others may be able to
+  read what they could not read before. LWS does not say how access rules are read or written: `lws-server` has `.acl`
+  resources, if it is set up for them. At least warn if the original has some. Its `rel="acl"` link does not tell: it
+  is always there, and leads to a `404` if there are none.
 - [x] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. *What is created, replaced, deleted or moved here is now changed in the listing that is
   kept for 2 s, too, so that it need not be read again for that. Only the size is asked

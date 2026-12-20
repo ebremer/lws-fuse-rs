@@ -6,6 +6,7 @@
 
 mod creating;
 mod discovery;
+mod links;
 mod listing;
 mod moving;
 mod navigation;
@@ -23,6 +24,8 @@ use tokio::sync::OnceCell;
 
 use crate::{Error, ErrorKind, Result};
 
+pub use links::Linked;
+pub(crate) use links::{UserLink, to_linkset};
 pub use listing::Member;
 pub use navigation::Listing;
 pub use read::{Download, RangeRead};

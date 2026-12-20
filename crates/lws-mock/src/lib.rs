@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod links;
 mod moving;
 mod protection;
 mod provider;
@@ -37,6 +38,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 
+use links::UserLink;
 pub use protection::Protection;
 pub use provider::{ALICE, CLIENT, MockProvider, ProviderSettings, claims, token};
 
@@ -63,6 +65,15 @@ pub struct Settings {
     /// a `type` link of the other kind, anchored at `#about`, a fragment of the resource and so
     /// another resource. The resource's own links name it as their anchor.
     pub user_defined_links: bool,
+    /// As in the drafts before that: nothing has a description, and the links that clients have made are only
+    /// in the linksets, and not in the headers.
+    pub links_apart: bool,
+    /// Everything has a link with this relation, which only the server may change.
+    pub own_relation: Option<&'static str>,
+    /// Keep only the links about a resource itself, and only where they lead, without saying so.
+    pub simple_links: bool,
+    /// Answer every `GET` of a linkset with this status.
+    pub linkset_status: Option<u16>,
     /// Every listed member carries a title and a modification date of 1999, as if from its
     /// description, under their full IRIs.
     pub exposed_metadata: bool,
@@ -103,6 +114,9 @@ pub struct Settings {
     pub weak_linkset_etags: bool,
     /// The origin in the links to linksets.
     pub linkset_origin: Option<String>,
+    /// The origin in what linksets say that they are about, as with a server that does not know of the proxy
+    /// before it.
+    pub anchor_origin: Option<String>,
     /// Where the links to the storage description lead, which is served there too; to `/storage` when
     /// `None`.
     pub storage_link: Option<String>,
@@ -153,6 +167,10 @@ impl Default for Settings {
             minimal_listing: false,
             earlier_draft_media: false,
             user_defined_links: false,
+            links_apart: false,
+            own_relation: None,
+            simple_links: false,
+            linkset_status: None,
             exposed_metadata: false,
             ignore_range: false,
             max_range: None,
@@ -171,6 +189,7 @@ impl Default for Settings {
             move_status: None,
             weak_linkset_etags: false,
             linkset_origin: None,
+            anchor_origin: None,
             storage_link: None,
             flat_ids: false,
             rename_on_create: false,
@@ -234,6 +253,8 @@ struct Resource {
     version: u64,
     /// The version of its linkset.
     links_version: u64,
+    /// The links that clients have made.
+    links: Vec<UserLink>,
     modified: SystemTime,
 }
 
@@ -358,9 +379,40 @@ impl MockServer {
             data: content.map(|(data, _)| data).unwrap_or_default(),
             version: state.versions,
             links_version: state.versions,
+            links: Vec::new(),
             modified: UNIX_EPOCH + NEW_YEAR,
         };
         state.resources.insert(path.to_owned(), resource);
+    }
+
+    /// Adds a link to the linkset of the resource at `path`, as if from a client. It is `about` the resource
+    /// itself if that is empty, about a part of it if it begins with `#`, or else about what has that URI. The
+    /// `target` has an `href`, and can have other attributes.
+    pub fn link(&self, path: &str, about: &str, relation: &str, target: Value) {
+        let mut state = self.state();
+        let resource = state.resources.get_mut(path).expect("a resource");
+        resource.links.push(UserLink {
+            about: about.to_owned(),
+            relation: relation.to_owned(),
+            target,
+        });
+    }
+
+    /// The links that the resource at `path` has from clients, in the form `[about] relation target`, in the
+    /// order of the alphabet.
+    pub fn links(&self, path: &str) -> Vec<String> {
+        let state = self.state();
+        let links = state.resources.get(path).map_or(&[][..], |r| &r.links);
+        let links = links.iter().map(|link| {
+            let start = format!("{} {}", link.about, link.relation);
+            match link.target.as_object() {
+                Some(target) if target.len() == 1 => format!("{start} {}", link.target["href"]),
+                _ => format!("{start} {}", link.target),
+            }
+        });
+        let mut links: Vec<_> = links.map(|l| l.trim_start().replace('"', "'")).collect();
+        links.sort();
+        links
     }
 
     /// Stores a text file at `path`, in the container its path says, which is created if missing.

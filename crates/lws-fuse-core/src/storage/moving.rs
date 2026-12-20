@@ -15,7 +15,7 @@ use super::{Member, Storage};
 use crate::path::name_of;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
-const LINKSET: &str = "application/linkset+json";
+pub(super) const LINKSET: &str = "application/linkset+json";
 
 /// What is to be changed to move a resource.
 struct Links {
@@ -206,7 +206,7 @@ pub(super) fn status(error: &Error) -> Option<u16> {
 }
 
 /// Whether the server may have done what it was asked to, although there is no answer.
-fn is_answer_lost(error: &Error) -> bool {
+pub(super) fn is_answer_lost(error: &Error) -> bool {
     matches!(error.request(), Some(RequestError::Transport(_)))
 }
 

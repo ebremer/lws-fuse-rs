@@ -72,14 +72,25 @@ This needs a server that sends strong `ETag`s, which LWS wants of them. Without 
 
 ## Renaming and moving
 
-To copy and delete is what LWS leaves for a new name. It takes time for large files, and what is linked to the file
-on the server (its metadata) stays behind with the original. The original is only deleted when the copy is complete,
-and if it is still the version that was copied.
+To copy and delete is what LWS leaves for a new name. It takes time for large files. The original is only deleted when
+the copy is complete, and if it is still the version that was copied.
 
 A directory is copied with everything in it, if that is not more than 1000 files and directories. With more, `mv` on
-Linux copies them one by one itself. On Windows the rename fails: create the new directory, and move the files there.
+Linux copies them one by one itself, without their links. On Windows the rename fails: create the new directory, and
+move the files there.
 
-A server that can move things to another directory does it in one step, however much is in it.
+The links that a file or directory has on the server (in its linkset), to a licence or an author for example, go with
+it to the new name:
+
+- Links to something that is renamed with it lead to where that is then.
+- A file that is replaced keeps its links, and gets those of the one that takes its place.
+- If the server does not take some, they are saved in `.lws/recovery`, and lws-fuse says so.
+
+**Lost with the old name** are the description of a file (RDF that the server keeps beside it), and access rules that
+are only for this file. So if you have kept others from reading it, check that again after you have renamed it. Programs
+that copy a file themselves, such as `cp` and the Explorer, only copy what is in it, and not its links either.
+
+A server that can move things to another directory does it in one step, however much is in it. Nothing is lost then.
 
 On Windows nothing else is done on a drive while something on it is renamed. So if that takes longer than a second, it
 goes on in the background, and looks as if it were done:

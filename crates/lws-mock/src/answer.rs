@@ -20,7 +20,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
-use crate::moving::linkset_of;
+use crate::links::linkset_of;
 use crate::{Failure, PutCreates, Resource, Settings, State, lock};
 
 pub const LWS: &str = "https://www.w3.org/ns/lws#";
@@ -350,6 +350,7 @@ impl State {
             media_type: text(request, CONTENT_TYPE).unwrap_or_default().to_owned(),
             version: self.versions,
             links_version: self.versions,
+            links: Vec::new(),
             modified: SystemTime::now(),
         };
         let mut answer = resource.describe(Answer::status(201), id, &self.settings, origin);
@@ -588,6 +589,15 @@ impl Resource {
                 format!(r#"{linkset}; rel="linkset"; {json}{own_linkset}"#),
             )
             .header(LINK, format!(r#"<{storage}>; rel="{LWS}storage""#));
+        if !settings.links_apart {
+            answer = answer.header(LINK, format!(r#"<{path}.desc>; rel="describedby""#));
+            for link in &self.links {
+                answer = answer.header(LINK, link.header(&format!("{origin}{path}")));
+            }
+        }
+        if let Some(relation) = settings.own_relation {
+            answer = answer.header(LINK, format!(r#"<{path}.own>; rel="{relation}""#));
+        }
         match &self.parent {
             Some(parent) => answer.header(LINK, format!(r#"<{parent}>; rel="up""#)),
             None => answer,

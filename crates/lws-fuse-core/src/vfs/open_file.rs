@@ -645,6 +645,7 @@ mod tests {
             etag: Some("W/\"1\"".into()),
             media_type: None,
             modified: Some(date(2)),
+            linked: None,
         };
         let file = LocalFile::new(&spool).unwrap();
         loaded.state().load(file, found);

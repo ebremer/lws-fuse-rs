@@ -5,9 +5,13 @@
 //! a directory likewise, with everything in it. Whatever fails on the way, the content is at one of the
 //! two places at least.
 //!
+//! The copy is also given the links that clients have made to the original. Those that the server does not
+//! take end up in the recovery directory.
+//!
 //! That takes time, and for some systems too much: see [`Vfs::rename_within`].
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,8 +26,8 @@ use super::files::{local, not_found};
 use super::journal::LocalFile;
 use super::open_file::{OpenFile, State};
 use super::renames::Rename;
-use super::{OpenFiles, Vfs, media_type};
-use crate::storage::{Expected, New, Stored};
+use super::{OpenFiles, Vfs, media_type, recovery};
+use crate::storage::{Expected, Linked, New, Stored, UserLink, to_linkset};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// A directory with more in it than this is not copied here. A program that is told so can do it itself,
@@ -42,6 +46,8 @@ struct Original {
     version: Option<String>,
     /// If this is the local copy of an open file: how many changes had been made to it by then.
     changes: Option<u64>,
+    /// What may have been linked to it.
+    linked: Option<Linked>,
 }
 
 /// A file of which there is a copy now.
@@ -49,6 +55,7 @@ struct Copied {
     from: StoragePath,
     version: Option<String>,
     changes: Option<u64>,
+    linked: Option<Linked>,
     /// Where the copy is.
     stored: Stored,
     media_type: String,
@@ -60,7 +67,7 @@ struct Item {
     directory: bool,
 }
 
-/// Where each directory is after it was copied.
+/// Where each directory is after it was copied, or each file, too.
 type Places = HashMap<StoragePath, StoragePath>;
 
 impl Vfs {
@@ -263,6 +270,16 @@ impl Vfs {
         self.give_up(to);
         let now = stored.path.clone();
         let copied = original.copied(from, stored, media_type);
+        if let Err(e) = self.copy_links_of_file(rename, replace, &copied).await {
+            if replace {
+                warn!(
+                    "{from} has been copied to {now}, but stays, as its links have not been: {e}"
+                );
+            } else {
+                self.delete_again(from, &[Item::file(&now)], &e).await;
+            }
+            return Err(e);
+        }
         rename.is_deleting(true);
         if let Err(e) = self.delete_original(rename, &copied).await {
             // What was at `to` before cannot be brought back, though.
@@ -367,9 +384,15 @@ impl Vfs {
         }
 
         let inside = self.persist(rename, |_| self.everything_in(from));
-        let inside = inside.await?;
+        let (inside, linked) = inside.await?;
         let mut created = Vec::new();
-        let copied = self.copy_tree(rename, replace, &inside, &mut created);
+        let copied = async {
+            let copied = self.copy_tree(rename, replace, &inside, &mut created);
+            let (copied, places) = copied.await?;
+            self.copy_links_of_tree(rename, replace, linked, &copied, &places)
+                .await?;
+            Ok((copied, places))
+        };
         let (copied, places) = match copied.await {
             Ok(copied) => copied,
             Err(e) => {
@@ -479,6 +502,107 @@ impl Vfs {
         let stored = self.put_copy(rename, to, &original, &media_type, None);
         let stored = stored.await?;
         Ok(Some(original.copied(from, stored, media_type)))
+    }
+
+    async fn copy_links_of_file(
+        &self,
+        rename: &Rename,
+        replace: bool,
+        copied: &Copied,
+    ) -> Result<()> {
+        let Some(linked) = copied.linked.clone() else {
+            return Ok(());
+        };
+        let copies = Places::from([(copied.from.clone(), copied.stored.path.clone())]);
+        let linked = vec![(copied.from.clone(), linked)];
+        self.copy_links(rename, replace, linked, &copies).await
+    }
+
+    /// Copies the links of the directories, as far as they are `linked`, and of the files that were `copied`.
+    async fn copy_links_of_tree(
+        &self,
+        rename: &Rename,
+        replace: bool,
+        mut linked: Vec<(StoragePath, Linked)>,
+        copied: &[Copied],
+        places: &Places,
+    ) -> Result<()> {
+        let mut copies = places.clone();
+        for copy in copied {
+            copies.insert(copy.from.clone(), copy.stored.path.clone());
+            let of_file = copy
+                .linked
+                .clone()
+                .map(|linked| (copy.from.clone(), linked));
+            linked.extend(of_file);
+        }
+        self.copy_links(rename, replace, linked, &copies).await
+    }
+
+    /// Gives the links of what is `linked` to its copies. Those that lead to something that was copied, too,
+    /// then lead to the copy of that.
+    ///
+    /// An existing file or directory that is replaced has its own links, and keeps them.
+    async fn copy_links(
+        &self,
+        rename: &Rename,
+        replace: bool,
+        linked: Vec<(StoragePath, Linked)>,
+        copies: &Places,
+    ) -> Result<()> {
+        let read = linked.into_iter().map(|(from, linked)| async move {
+            let links = self.persist(rename, |_| self.storage.links_of(&linked));
+            links.await.map(|links| (from, links))
+        });
+        let read: Result<Vec<_>> = several(read.collect()).await.into_iter().collect();
+        let mut read = read?;
+        read.retain(|(_, links)| !links.is_empty());
+        if read.is_empty() {
+            return Ok(());
+        }
+        let urls = self.persist(rename, |_| self.storage.urls_of(copies));
+        let urls = &urls.await?;
+        let give = read.into_iter().map(|(from, links)| async move {
+            let Some(to) = copies.get(&from) else {
+                return Ok(());
+            };
+            let links: Vec<_> = links.into_iter().map(|link| link.after(urls)).collect();
+            let is_new = !replace || *to != rename.to;
+            let add = |_| self.storage.add_links(to, &links, is_new);
+            let refused = self.persist(rename, add).await?;
+            if !refused.is_empty() {
+                self.rescue_links(&from, to, &refused).await;
+            }
+            Ok(())
+        });
+        several(give.collect()).await.into_iter().collect()
+    }
+
+    /// Saves the links of `from` in the recovery directory that its copy `to` could not be given.
+    async fn rescue_links(&self, from: &StoragePath, to: &StoragePath, links: &[UserLink]) {
+        let linkset = to_linkset(links).to_string();
+        let (spool, directory) = (self.spool.clone(), self.options.recovery.clone());
+        let (text, path) = (linkset.clone(), to.clone());
+        let save = move || {
+            let file = LocalFile::new(&spool)?;
+            file.as_file().write_all(text.as_bytes())?;
+            let path = path.split().and_then(|(directory, name)| {
+                let name = format!("{name}.linkset.json");
+                directory.child(&name).ok()
+            });
+            let path = path.ok_or(std::io::ErrorKind::InvalidInput)?;
+            recovery::save(file.path(), &path, &directory)
+        };
+        let saved = tokio::task::spawn_blocking(save).await;
+        match saved.unwrap_or_else(|e| Err(e.into())) {
+            Ok(copy) => warn!(
+                "Links of {from} could not be given to {to}; they are saved in {}",
+                copy.display()
+            ),
+            Err(e) => {
+                error!("Links of {from} could not be given to {to}, or saved ({e}): {linkset}")
+            }
+        }
     }
 
     /// Deletes the directory `from` with the files that were `copied`, one by one, the innermost
@@ -615,13 +739,14 @@ impl Vfs {
         let copy = open.and_then(|open| open.state().snapshot());
         if let Some(copy) = copy {
             if let Expected::Version(version) = copy.expected {
-                let found = self.storage.etag(path).await.unwrap_or_default();
-                if found.as_ref() == Some(&version) {
+                let found = self.storage.version(path).await.unwrap_or_default();
+                if found.0.as_ref() == Some(&version) {
                     return Ok(Some(Original {
                         file: copy.file,
                         media_type: copy.media_type,
                         version: Some(version),
                         changes: Some(copy.changes),
+                        linked: found.1,
                     }));
                 }
             }
@@ -633,15 +758,22 @@ impl Vfs {
             media_type: found.media_type,
             version: found.etag,
             changes: None,
+            linked: found.linked,
         }))
     }
 
-    /// Everything in the directory at `path` that the server lists, each directory before what is in it.
-    async fn everything_in(&self, path: &StoragePath) -> Result<Vec<Item>> {
-        let mut found = Vec::new();
+    /// Everything in the directory at `path` that the server lists, each directory before what is in it. And
+    /// those of the directories, this one too, that may have links.
+    async fn everything_in(
+        &self,
+        path: &StoragePath,
+    ) -> Result<(Vec<Item>, Vec<(StoragePath, Linked)>)> {
+        let (mut found, mut linked) = (Vec::new(), Vec::new());
         let mut next = vec![path.clone()];
         while let Some(directory) = next.pop() {
-            for member in self.storage.list(&directory).await?.members() {
+            let listing = self.storage.list(&directory).await?;
+            linked.extend(listing.linked().map(|l| (directory.clone(), l.clone())));
+            for member in listing.members() {
                 if found.len() == MOST_ENTRIES {
                     info!(
                         "{path} has too much in it to be copied here; the program has to do that"
@@ -658,7 +790,7 @@ impl Vfs {
                 }
             }
         }
-        Ok(found)
+        Ok((found, linked))
     }
 
     /// Whether a file was created here, and the server has never got it.
@@ -775,6 +907,7 @@ impl Original {
             from: from.clone(),
             version: self.version,
             changes: self.changes,
+            linked: self.linked,
             stored,
             media_type,
         }
