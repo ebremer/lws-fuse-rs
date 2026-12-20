@@ -4,6 +4,7 @@
 //! the protocol describes: from the storage's root, through each container's listing, to the member
 //! with that name.
 
+mod creating;
 mod discovery;
 mod listing;
 mod moving;
@@ -94,6 +95,8 @@ pub struct Storage {
     reported: AtomicBool,
     /// The server wants to be told which version a change replaces.
     asks_for_versions: AtomicBool,
+    /// The server may create with `PUT`.
+    chances: creating::Chances,
     /// The root of the mount, exactly as the server or the user named it.
     root: Url,
     options: Options,
@@ -159,6 +162,7 @@ impl Storage {
             authenticator,
             reported: AtomicBool::new(false),
             asks_for_versions: AtomicBool::new(false),
+            chances: creating::Chances::default(),
             root,
             options,
             tree: navigation::Tree::default(),

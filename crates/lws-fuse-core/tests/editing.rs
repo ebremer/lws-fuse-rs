@@ -8,34 +8,39 @@ use std::time::{Duration, Instant, SystemTime};
 use common::{LONG, MOMENT, Mounted, PATIENCE, arrives, kind, path, requested};
 use lws_fuse_core::ErrorKind;
 use lws_fuse_core::vfs::Position;
-use lws_mock::{Failure, MockServer, ROOT};
+use lws_mock::{Failure, MockServer, PutCreates, ROOT};
 
 // ---------------------------------------------------------------------- saving
 
 #[tokio::test]
 async fn a_new_file_is_uploaded_when_it_is_closed() {
-    let server = MockServer::start().await;
-    let vfs = Mounted::of(&server);
-    let file = vfs.create(path("/data.ttl")).await.unwrap();
-    vfs.write(&file, "<a> <b> ").await;
-    vfs.write(&file, "<c> .").await;
-    assert!(!server.exists("/alice/data.ttl"));
-    assert_eq!(vfs.copies(), 1);
-    vfs.close(&file).await.unwrap();
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        let server = MockServer::start().await;
+        server.set(|s| s.put_creates = put_creates);
+        let vfs = Mounted::of(&server);
+        let file = vfs.create(path("/data.ttl")).await.unwrap();
+        vfs.write(&file, "<a> <b> ").await;
+        vfs.write(&file, "<c> .").await;
+        assert!(!server.exists("/alice/data.ttl"));
+        assert_eq!(vfs.copies(), 1);
+        vfs.close(&file).await.unwrap();
 
-    assert_eq!(
-        server.text("/alice/data.ttl").as_deref(),
-        Some("<a> <b> <c> .")
-    );
-    let media_type = server.media_type("/alice/data.ttl");
-    assert_eq!(media_type.as_deref(), Some("text/turtle"), "by its name");
-    assert_eq!(server.requests(), ["GET /alice/", "POST /alice/"]);
-    assert!(vfs.saved().is_empty());
-    drop(file);
-    assert_eq!(vfs.copies(), 0);
-    let spool = vfs.local.path().join("spool");
-    drop(vfs.vfs);
-    assert_eq!(std::fs::read_dir(spool).unwrap().count(), 0);
+        let text = server.text("/alice/data.ttl");
+        assert_eq!(text.as_deref(), Some("<a> <b> <c> ."));
+        let media_type = server.media_type("/alice/data.ttl");
+        assert_eq!(media_type.as_deref(), Some("text/turtle"), "by its name");
+        let mut expected = vec!["GET /alice/", "PUT /alice/data.ttl"];
+        if put_creates == PutCreates::Nothing {
+            expected.push("POST /alice/");
+        }
+        assert_eq!(server.requests(), expected);
+        assert!(vfs.saved().is_empty());
+        drop(file);
+        assert_eq!(vfs.copies(), 0);
+        let spool = vfs.local.path().join("spool");
+        drop(vfs.vfs);
+        assert_eq!(std::fs::read_dir(spool).unwrap().count(), 0);
+    }
 }
 
 #[tokio::test]
@@ -396,10 +401,10 @@ async fn everything_open_is_uploaded_when_asked_for() {
     }
     vfs.sync_all().await.unwrap();
     assert_eq!(server.created().len(), 3);
-    for file in &open {
+    for (i, file) in open.iter().enumerate() {
         vfs.close(file).await.unwrap();
+        assert_eq!(server.uploads(&format!("/alice/{i}.txt")), 1);
     }
-    assert_eq!(server.count_method("PUT"), 0);
 }
 
 // ---------------------------------------------------------------------- what is shown
@@ -544,11 +549,20 @@ async fn who_opens_a_file_during_a_conflict_does_not_lose_anything() {
 /// version. There is nothing to settle, as the server has what it should have.
 #[tokio::test]
 async fn an_upload_whose_answer_was_lost_is_no_conflict() {
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        lose_answers(put_creates).await;
+    }
+}
+
+async fn lose_answers(put_creates: PutCreates) {
     let server = MockServer::start().await;
+    server.set(|s| s.put_creates = put_creates);
     let vfs = Mounted::with(&server, MOMENT, MOMENT);
     let file = vfs.create(path("/a.txt")).await.unwrap();
     vfs.write(&file, "v1").await;
-    server.fail_next(1, Failure::Disconnect);
+    // To the request that creates it.
+    let refused = usize::from(put_creates == PutCreates::Nothing);
+    server.fail_after(refused, Failure::Disconnect);
     assert_eq!(kind(vfs.close(&file).await), Some(ErrorKind::Io));
     assert_eq!(server.text("/alice/a.txt").as_deref(), Some("v1"));
     assert_eq!(vfs.saved(), ["v1"], "for now");
@@ -782,7 +796,7 @@ async fn changes_are_saved_before_the_last_attempt_to_upload_them() {
         let vfs = vfs.vfs.clone();
         async move { vfs.shut_down().await }
     });
-    requested(&server, "POST /alice/").await;
+    requested(&server, "PUT /alice/open.txt").await;
     assert_eq!(vfs.saved(), ["unsaved"]);
     shutting_down.abort();
 }
@@ -810,7 +824,7 @@ async fn a_file_deleted_while_it_is_open_does_not_come_back() {
     vfs.close(&unread).await.unwrap();
     vfs.shut_down().await;
     assert_eq!(server.text("/alice/f.txt").as_deref(), Some("another"));
-    assert_eq!(server.count_method("PUT"), 0);
+    assert_eq!(server.uploads("/alice/f.txt"), 1);
     assert!(vfs.saved().is_empty());
 }
 
@@ -903,9 +917,13 @@ async fn what_exists_is_not_created() {
 /// The usual life of a file, whatever its URL.
 #[tokio::test]
 async fn everyday_work_does_not_depend_on_the_urls() {
-    for flat in [false, true] {
+    for (flat, put_creates) in [
+        (false, PutCreates::Nothing),
+        (true, PutCreates::Nothing),
+        (false, PutCreates::WhatIsAskedFor),
+    ] {
         let server = MockServer::start().await;
-        server.set(|s| s.flat_ids = flat);
+        server.set(|s| (s.flat_ids, s.put_creates) = (flat, put_creates));
         let vfs = Mounted::of(&server);
         let docs = vfs.create_dir(&path("/docs")).await.unwrap();
         assert!(vfs.stat(&docs).await.unwrap().directory);

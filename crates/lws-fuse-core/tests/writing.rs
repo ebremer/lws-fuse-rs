@@ -9,7 +9,7 @@ use lws_client::Url;
 use lws_client::auth::{Authenticator, BoxFuture, RequestParts, ResponseParts};
 use lws_fuse_core::storage::{Expected, Options, Storage, Stored};
 use lws_fuse_core::{ErrorKind, Result, StoragePath};
-use lws_mock::{Failure, MockServer, ROOT};
+use lws_mock::{Failure, MockServer, PutCreates, ROOT};
 use tempfile::TempDir;
 
 fn path(p: &str) -> StoragePath {
@@ -100,7 +100,14 @@ async fn new_resources_are_posted_to_their_container_with_a_name() {
     assert_eq!(stored.path, path(name));
 
     assert_eq!(server.created(), ["/alice/my%20docs/", url]);
-    assert_eq!(server.count_method("PUT"), 0, "PUT only updates in LWS");
+    let expected = [
+        "GET /alice/",
+        "PUT /alice/my%20docs/", // which shows that this server does not create with it
+        "POST /alice/",
+        "GET /alice/my%20docs/",
+        "POST /alice/my%20docs/",
+    ];
+    assert_eq!(server.requests(), expected);
     assert_eq!(server.text(url).as_deref(), Some("data"));
     assert_eq!(server.media_type(url).as_deref(), Some("text/plain"));
     assert_eq!(client.names("/my docs").await, ["a b:c%é.txt"]);
@@ -171,16 +178,21 @@ async fn a_resource_whose_place_is_not_stated_is_looked_up() {
 /// Requests there would carry the storage's credentials to another server.
 #[tokio::test]
 async fn a_resource_placed_on_another_origin_is_not_followed() {
-    let server = MockServer::start().await;
-    server.set(|s| s.location_origin = Some("http://elsewhere.invalid".into()));
-    let client = Client::of(&server);
-    let stored = client.saved("/n.txt", "n", &Expected::Nothing).await;
-    assert_eq!(stored.path, path("/n.txt"));
-    let target = client.local.path().join("copy");
-    let found = client.storage.download(&path("/n.txt"), &target).await;
-    let found = found.unwrap().expect("found in the listing");
-    assert!(stored.etag.is_some());
-    assert_eq!(found.etag, stored.etag);
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        let server = MockServer::start().await;
+        server.set(|s| {
+            s.put_creates = put_creates;
+            s.location_origin = Some("http://elsewhere.invalid".into());
+        });
+        let client = Client::of(&server);
+        let stored = client.saved("/n.txt", "n", &Expected::Nothing).await;
+        assert_eq!(stored.path, path("/n.txt"));
+        let target = client.local.path().join("copy");
+        let found = client.storage.download(&path("/n.txt"), &target).await;
+        let found = found.unwrap().expect("found in the listing");
+        assert!(stored.etag.is_some());
+        assert_eq!(found.etag, stored.etag);
+    }
 }
 
 #[tokio::test]
@@ -253,6 +265,311 @@ async fn one_directory_that_refuses_new_files_says_nothing_about_others() {
     let kind = client.refused("/ro/x.txt", "x", &Expected::Nothing).await;
     assert_eq!(kind, ErrorKind::Forbidden);
     client.saved("/ok.txt", "ok", &Expected::Nothing).await;
+}
+
+// ---------------------------------------------------------------------- creating with PUT
+
+/// A server that creates with `PUT`. It chooses another name for what is created with `POST`.
+async fn putting_server() -> MockServer {
+    let server = MockServer::start().await;
+    server.set(|s| {
+        s.put_creates = PutCreates::WhatIsAskedFor;
+        s.rename_on_create = true;
+        s.length_required = true;
+    });
+    server
+}
+
+#[tokio::test]
+async fn a_name_is_kept_if_the_server_creates_with_put() {
+    let server = putting_server().await;
+    let client = Client::of(&server);
+    let docs = client.storage.create_directory(&path("/My docs")).await;
+    assert_eq!(docs.unwrap(), path("/My docs"));
+    let names = [
+        (".git", ".git"),
+        ("100%.txt", "100%25.txt"),
+        ("a#b?c.txt", "a%23b%3Fc.txt"),
+        ("caf\u{e9}.txt", "caf%C3%A9.txt"),
+        ("notes.txt~", "notes.txt~"),
+    ];
+    let mut expected = vec!["/alice/My%20docs/".to_owned()];
+    for (name, encoded) in names {
+        let p = format!("/My docs/{name}");
+        let stored = client.saved(&p, name, &Expected::Nothing).await;
+        assert_eq!(stored.path, path(&p));
+        let url = format!("/alice/My%20docs/{encoded}");
+        assert_eq!(server.text(&url).as_deref(), Some(name));
+        assert_eq!(server.media_type(&url).as_deref(), Some("text/plain"));
+        client.saved(&p, "changed", &version(&stored)).await;
+        assert_eq!(server.text(&url).as_deref(), Some("changed"));
+        expected.push(url);
+    }
+    assert_eq!(client.names("/My docs").await, names.map(|(name, _)| name));
+    assert_eq!(server.created(), expected);
+    assert_eq!(server.count_method("POST"), 0);
+    let found = client.storage.stat(&path("/My docs")).await.unwrap();
+    assert!(found.unwrap().directory);
+}
+
+#[tokio::test]
+async fn nothing_is_overwritten_by_creating_with_put() {
+    let server = putting_server().await;
+    server.mkdir("/alice/d/");
+    let client = Client::of(&server);
+    client.names("/").await;
+    // Since then somebody else has created it.
+    server.put_file("/alice/a.txt", "theirs");
+    server.mkdir("/alice/e/");
+    let kind = client.refused("/a.txt", "mine", &Expected::Nothing).await;
+    assert_eq!(kind, ErrorKind::Exists);
+    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("theirs"));
+    let refused = client.storage.create_directory(&path("/e")).await;
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::Exists);
+    assert_eq!(server.created(), [""; 0]);
+
+    // What has the URL is in another directory, as if it had been moved there.
+    server.add_file("/alice/b.txt", "/alice/d/", "moved", "text/plain");
+    let stored = client.saved("/b.txt", "mine", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/b.txt-srv"), "the server has to choose");
+    assert_eq!(server.text("/alice/b.txt").as_deref(), Some("moved"));
+    let stored = client.saved("/c.txt", "mine", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/c.txt"), "which is only about that URL");
+}
+
+/// A server can refuse a `PUT` because of the name, or of what this user may do, or since it has no use for it.
+#[tokio::test]
+async fn what_cannot_be_created_with_put_is_posted() {
+    for status in [
+        400, 401, 403, 404, 405, 409, 412, 414, 415, 422, 428, 500, 501,
+    ] {
+        let only_replaces = matches!(status, 404 | 405 | 501);
+        for proven in [false, true] {
+            let server = putting_server().await;
+            let client = Client::of(&server);
+            if proven {
+                client.saved("/first", "1", &Expected::Nothing).await;
+            }
+            client.names("/").await;
+            server.fail_next(1, Failure::Status(status));
+            let stored = client.saved("/a.txt", "a", &Expected::Nothing).await;
+            assert_eq!(stored.path, path("/a.txt-srv"), "{status}");
+            let stored = client.saved("/b.txt", "b", &Expected::Nothing).await;
+            let given_up = only_replaces && !proven;
+            let expected = if given_up { "/b.txt-srv" } else { "/b.txt" };
+            assert_eq!(stored.path, path(expected), "{status}, proven: {proven}");
+            assert_eq!(client.names("/").await.len(), 2 + usize::from(proven));
+        }
+    }
+}
+
+/// Each time the content is sent twice.
+#[tokio::test]
+async fn a_server_that_never_creates_with_put_is_not_asked_forever() {
+    let server = putting_server().await;
+    let client = Client::of(&server);
+    for i in 0..5 {
+        client.names("/").await;
+        server.plan((i < 3).then_some(Some(Failure::Status(403))));
+        let stored = client
+            .saved(&format!("/{i}"), "x", &Expected::Nothing)
+            .await;
+        assert_eq!(stored.path, path(&format!("/{i}-srv")));
+    }
+    assert_eq!(server.count_method("PUT"), 3);
+
+    // This says nothing about it, as a `POST` is refused, too.
+    let server = putting_server().await;
+    server.set(|s| s.write_status = Some(403));
+    let client = Client::of(&server);
+    for _ in 0..4 {
+        let kind = client.refused("/a", "x", &Expected::Nothing).await;
+        assert_eq!(kind, ErrorKind::Forbidden);
+    }
+    server.set(|s| s.write_status = None);
+    let stored = client.saved("/a", "x", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/a"));
+
+    // It may end the connection instead of answering.
+    let server = putting_server().await;
+    server.set(|s| s.put_creates = PutCreates::Nothing);
+    let client = Client::of(&server);
+    for _ in 0..3 {
+        client.names("/").await;
+        server.fail_next(1, Failure::Disconnect);
+        let kind = client.refused("/a", "x", &Expected::Nothing).await;
+        assert_eq!(kind, ErrorKind::Io);
+    }
+    client.saved("/a", "x", &Expected::Nothing).await;
+    assert_eq!(server.count_method("PUT"), 3);
+}
+
+/// As on a laptop that is not connected for a while.
+#[tokio::test]
+async fn a_server_that_is_away_has_not_refused_anything() {
+    let server = putting_server().await;
+    let client = Client::with(
+        &server,
+        None,
+        Options {
+            attempts: 1,
+            listing_ttl: Duration::from_secs(60),
+            ..options()
+        },
+    );
+    client.names("/").await;
+    let port = server.origin().rsplit_once(':').unwrap().1.parse().unwrap();
+    server.stop().await;
+    let upload = async |p| client.refused(p, "x", &Expected::Nothing).await;
+    let kinds = tokio::join!(upload("/a"), upload("/b"), upload("/c"), upload("/d"));
+    assert_eq!(
+        kinds,
+        (ErrorKind::Io, ErrorKind::Io, ErrorKind::Io, ErrorKind::Io)
+    );
+    let started = Instant::now();
+    let server = loop {
+        match MockServer::start_on(port).await {
+            Ok(server) => break server,
+            Err(e) => assert!(started.elapsed() < Duration::from_secs(10), "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    server.set(|s| {
+        (s.put_creates, s.rename_on_create) = (PutCreates::WhatIsAskedFor, true);
+    });
+    let stored = client.saved("/a", "x", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/a"));
+}
+
+/// Large content would be sent twice in vain.
+#[tokio::test]
+async fn what_a_post_would_not_change_is_not_posted() {
+    for (status, expected) in [
+        (408, ErrorKind::Io),
+        (413, ErrorKind::TooLarge),
+        (429, ErrorKind::Busy),
+        (502, ErrorKind::Io),
+        (503, ErrorKind::Busy),
+        (507, ErrorKind::NoSpace),
+    ] {
+        let server = putting_server().await;
+        server.set(|s| s.write_status = Some(status));
+        let client = Client::of(&server);
+        for _ in 0..3 {
+            let kind = client.refused("/a", "x", &Expected::Nothing).await;
+            assert_eq!(kind, expected, "{status}");
+        }
+        // Nor does it say anything about creating with `PUT`.
+        server.set(|s| s.write_status = None);
+        let stored = client.saved("/a", "x", &Expected::Nothing).await;
+        assert_eq!(stored.path, path("/a"), "{status}");
+        assert_eq!(server.count_method("POST"), 0, "{status}");
+    }
+    // It was created before something went wrong.
+    let server = putting_server().await;
+    let client = Client::of(&server);
+    client.names("/").await;
+    server.put_file("/alice/a", "x");
+    server.fail_next(1, Failure::Status(500));
+    let kind = client.refused("/a", "x", &Expected::Nothing).await;
+    assert_eq!(kind, ErrorKind::Io);
+    assert_eq!(server.count_method("POST"), 0);
+}
+
+/// That a URL begins with that of a container means nothing in LWS.
+#[tokio::test]
+async fn what_put_creates_has_to_be_what_and_where_it_should() {
+    for (put_creates, file) in [
+        (PutCreates::InTheRoot, true),
+        (PutCreates::OnlyFiles, false),
+    ] {
+        let server = putting_server().await;
+        server.mkdir("/alice/d/");
+        server.set(|s| s.put_creates = put_creates);
+        let client = Client::of(&server);
+        let created = if file {
+            client.saved("/d/new", "x", &Expected::Nothing).await.path
+        } else {
+            let created = client.storage.create_directory(&path("/d/new")).await;
+            created.unwrap()
+        };
+        assert_eq!(created, path("/d/new-srv"));
+        assert_eq!(client.names("/d").await, ["new-srv"]);
+        assert_eq!(client.names("/").await, ["d"], "deleted again");
+        let found = client.storage.stat(&created).await.unwrap().unwrap();
+        assert_eq!(found.directory, !file);
+        client.saved("/d/next", "x", &Expected::Nothing).await;
+        assert_eq!(server.count_method("PUT"), 1);
+    }
+    // It may have been there before if it was not created now.
+    let server = putting_server().await;
+    let client = Client::of(&server);
+    client.names("/").await;
+    server.fail_next(1, Failure::Status(204));
+    let stored = client.saved("/a", "x", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/a-srv"));
+    assert_eq!(server.count_method("DELETE"), 0);
+}
+
+/// Something can happen to it before it is deleted again.
+#[tokio::test]
+async fn what_was_misplaced_stays_if_somebody_else_has_changed_it() {
+    let server = putting_server().await;
+    server.mkdir("/alice/d/");
+    let client = Client::of(&server);
+    client.names("/d").await;
+    server.set(|s| {
+        (s.put_creates, s.delay) = (PutCreates::InTheRoot, Duration::from_millis(60));
+    });
+    let (stored, ()) = tokio::join!(client.saved("/d/new", "mine", &Expected::Nothing), async {
+        while !server.exists("/alice/new") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.put_file("/alice/new", "theirs");
+    });
+    assert_eq!(stored.path, path("/d/new-srv"));
+    assert_eq!(server.text("/alice/new").as_deref(), Some("theirs"));
+}
+
+#[tokio::test]
+async fn an_answer_need_not_say_where_put_has_created_something() {
+    let server = putting_server().await;
+    server.set(|s| {
+        (s.links_on_creation, s.omit_location) = (false, true);
+        s.etag_on_writes = false;
+    });
+    let client = Client::of(&server);
+    let directory = client.storage.create_directory(&path("/d")).await;
+    assert_eq!(directory.unwrap(), path("/d"));
+    let stored = client.saved("/d/a.txt", "v1", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/d/a.txt"));
+    client.saved("/d/a.txt", "v2", &version(&stored)).await;
+    assert_eq!(server.text("/alice/d/a.txt").as_deref(), Some("v2"));
+    assert_eq!(server.count_method("POST"), 0);
+}
+
+/// A `PUT` there could change who has access to `a.txt`.
+#[tokio::test]
+async fn a_name_that_may_have_a_meaning_for_the_server_is_posted() {
+    let server = putting_server().await;
+    let client = Client::of(&server);
+    for name in ["a.txt.acl", "a.txt.acr", ".meta", "A.TXT.DESC"] {
+        let p = format!("/{name}");
+        let stored = client.saved(&p, "x", &Expected::Nothing).await;
+        assert_eq!(stored.path, path(&format!("{p}-srv")));
+    }
+    assert_eq!(server.count_method("PUT"), 0);
+}
+
+#[tokio::test]
+async fn a_container_whose_url_is_no_prefix_is_posted_to() {
+    let server = putting_server().await;
+    server.set(|s| s.flat_ids = true);
+    server.add("/id/7f3a", Some(ROOT));
+    let client = Client::of(&server);
+    let stored = client.saved("/7f3a/a.txt", "x", &Expected::Nothing).await;
+    assert_eq!(stored.path, path("/7f3a/a.txt-srv"));
+    assert_eq!(server.requests().last().unwrap(), "POST /id/7f3a");
     assert_eq!(server.count_method("PUT"), 0);
 }
 
@@ -430,43 +747,57 @@ async fn a_conflict_over_a_file_is_not_about_a_full_directory() {
 
 #[tokio::test]
 async fn a_change_that_the_server_puts_off_is_tried_again() {
-    let server = MockServer::start().await;
-    let client = Client::of(&server);
-    client.names("/").await;
     let later = Failure::RetryAfter(503, "0".into());
-    server.fail_next(2, later.clone());
-    let created = client.saved("/a.txt", "v1", &Expected::Nothing).await;
-    server.fail_next(2, later.clone());
-    client.saved("/a.txt", "v2", &version(&created)).await;
-    assert_eq!(server.text("/alice/a.txt").as_deref(), Some("v2"));
-    server.fail_next(2, later);
-    client.storage.delete(&path("/a.txt"), false).await.unwrap();
-    for method in ["POST", "PUT", "DELETE"] {
-        assert_eq!(server.count_method(method), 3, "{method}");
+    for (put_creates, requests) in [
+        (PutCreates::Nothing, [4, 3, 3]), // the first `PUT` is refused at once
+        (PutCreates::WhatIsAskedFor, [6, 0, 3]),
+    ] {
+        let server = MockServer::start().await;
+        server.set(|s| s.put_creates = put_creates);
+        let client = Client::of(&server);
+        client.names("/").await;
+        server.fail_next(2, later.clone());
+        if put_creates == PutCreates::Nothing {
+            server.plan([None, Some(later.clone()), Some(later.clone())]);
+        }
+        let created = client.saved("/a.txt", "v1", &Expected::Nothing).await;
+        server.fail_next(2, later.clone());
+        client.saved("/a.txt", "v2", &version(&created)).await;
+        assert_eq!(server.text("/alice/a.txt").as_deref(), Some("v2"));
+        server.fail_next(2, later.clone());
+        client.storage.delete(&path("/a.txt"), false).await.unwrap();
+        let sent = ["PUT", "POST", "DELETE"].map(|method| server.count_method(method));
+        assert_eq!(sent, requests, "{put_creates:?}");
+        assert_eq!(server.created().len(), 1);
     }
-    assert_eq!(server.created().len(), 1);
 }
 
 /// The answer was lost, so the resource may have been created: again would make two of them.
 #[tokio::test]
 async fn a_new_file_is_not_sent_again_after_a_lost_connection() {
-    let server = MockServer::start().await;
-    let client = Client::of(&server);
-    client.names("/").await;
-    server.fail_next(1, Failure::Disconnect);
-    let kind = client.refused("/a.txt", "v1", &Expected::Nothing).await;
-    assert_eq!(kind, ErrorKind::Io);
-    assert_eq!(server.created(), ["/alice/a.txt"]);
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        let server = MockServer::start().await;
+        server.set(|s| s.put_creates = put_creates);
+        let client = Client::of(&server);
+        client.names("/").await;
+        // The answer to the request that creates it.
+        let refused = usize::from(put_creates == PutCreates::Nothing);
+        server.fail_after(refused, Failure::Disconnect);
+        let kind = client.refused("/a.txt", "v1", &Expected::Nothing).await;
+        assert_eq!(kind, ErrorKind::Io);
+        assert_eq!(server.created(), ["/alice/a.txt"]);
 
-    // The next attempt finds it. Replacing or deleting twice does no harm.
-    let kind = client.refused("/a.txt", "v1", &Expected::Nothing).await;
-    assert_eq!(kind, ErrorKind::Exists);
-    server.fail_next(1, Failure::Disconnect);
-    client.saved("/a.txt", "v2", &Expected::Anything).await;
-    assert_eq!(server.count("PUT /alice/a.txt"), 2);
-    server.fail_next(1, Failure::Disconnect);
-    client.storage.delete(&path("/a.txt"), false).await.unwrap();
-    assert_eq!(server.count("DELETE /alice/a.txt"), 2);
+        // The next attempt finds it. Replacing or deleting twice does no harm.
+        let kind = client.refused("/a.txt", "v1", &Expected::Nothing).await;
+        assert_eq!(kind, ErrorKind::Exists);
+        assert_eq!(server.count("PUT /alice/a.txt"), 1);
+        server.fail_next(1, Failure::Disconnect);
+        client.saved("/a.txt", "v2", &Expected::Anything).await;
+        assert_eq!(server.count("PUT /alice/a.txt"), 3);
+        server.fail_next(1, Failure::Disconnect);
+        client.storage.delete(&path("/a.txt"), false).await.unwrap();
+        assert_eq!(server.count("DELETE /alice/a.txt"), 2);
+    }
 }
 
 /// Where no connection was made, nothing was created.
@@ -496,7 +827,7 @@ async fn a_new_file_is_sent_again_if_the_server_could_not_be_reached() {
     };
     let upload = client.saved("/a.txt", "v1", &Expected::Nothing);
     let (_, server) = tokio::join!(upload, restarted);
-    assert_eq!(server.requests(), ["POST /alice/"]);
+    assert_eq!(server.requests(), ["PUT /alice/a.txt", "POST /alice/"]);
 }
 
 #[tokio::test]
@@ -563,6 +894,7 @@ impl Authenticator for Renewed {
 #[tokio::test]
 async fn an_upload_whose_token_is_refused_is_sent_again_with_a_new_one() {
     let server = MockServer::start().await;
+    server.set(|s| s.put_creates = PutCreates::WhatIsAskedFor);
     server.put_file("/alice/a.txt", "v1");
     for (p, expected) in [
         ("/a.txt", Expected::Anything),
@@ -581,4 +913,5 @@ async fn an_upload_whose_token_is_refused_is_sent_again_with_a_new_one() {
     assert_eq!(server.text("/alice/a.txt").as_deref(), Some("v2"));
     assert_eq!(server.text("/alice/b.txt").as_deref(), Some("v2"));
     assert_eq!(server.created(), [ROOT.to_owned() + "b.txt"]);
+    assert_eq!(server.count_method("POST"), 0, "for want of a token");
 }

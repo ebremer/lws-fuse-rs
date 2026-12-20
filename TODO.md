@@ -24,7 +24,7 @@ D1 and D2 were confirmed on 2026-12-19. The others are defaults, which the rest 
 | D1 | Protocol code | **Build on the `lws-client` Rust crate** (`D:\lws\lws-client\rust`), as a git dependency pinned to a commit | It already has discovery, listings, CRUD, linksets, token exchange, `did:key`/CID/SAML credentials and JWTs, follows `e72696c`, and is yours and MIT | Port `LWSClient` and `LwsAuthProvider` afresh: self-contained, but a second copy of security-critical code to update with every draft |
 | D2 | Where its gaps are fixed | **In `lws-client`**, where the fault is the library's (Phase 1); here otherwise | Other users of the crate benefit | Work around all of them here; possible, but means our own `Authenticator` |
 | D3 | Windows binding | **`winfsp_wrs`** (MIT) | Prebuilt bindings, works here (section 2) | `winfsp`: more active, but LGPL-3.0-only, and its build runs bindgen, which needs LLVM (not installed here) |
-| D4 | Servers of older drafts | **Supported, but late** (Phase 8) | Parity with Java, without slowing the first release | Drop it: no Turtle parser, no `PUT` creation, less authorization code |
+| D4 | Servers of older drafts | **Supported, but late** (Phase 8) | Parity with Java, without slowing the first release | Drop it: no Turtle parser, less authorization code |
 | D5 | macOS | **Last, and optional** (Phase 9) | `fuser` 0.21 needs macOS 27 and macFUSE 5.5 or later, and there is no Mac here to test on | Leave it out |
 
 D1 has one cost: crates.io refuses crates with git dependencies, so publishing there needs
@@ -232,7 +232,8 @@ the `MoveResource` capability for Phase 6).
   response has none. Keep the server's media type, and guess by extension only for new files. *Streamed
   from disk with a `Content-Length`. The time limit is on standing still, not on the whole upload.*
 - [x] **P4-3** Create with `POST` and a `Slug` hint. Follow the name the server chose, and don't follow a
-  `Location` on another origin. Without a `Location`, list the parent again to find the resource.
+  `Location` on another origin. Without a `Location`, list the parent again to find the resource. *Since then a
+  `PUT` is tried first, which keeps the name (section 6).*
 - [x] **P4-4** Never lose data. A failed upload stays pending and is copied to `~/.lws/recovery/`; on a
   conflict the local version goes there and the mount shows the server's. Unmounting uploads what is left.
   *Beyond the Java client:*
@@ -377,7 +378,7 @@ against the mock.*
 
 ### Phase 8: servers of older drafts
 
-- [ ] **P8-1** Turtle listings with in-body paging (`oxttl`); `PUT` creation when `POST` has never worked.
+- [ ] **P8-1** Turtle listings with in-body paging (`oxttl`). *Creating with `PUT` is done (section 6).*
 - [ ] **P8-2** Retry a refused `resource` (`invalid_target`) with the storage; accept the `id-token`
   spelling; look for authorization server metadata in the other two places Java tries.
 - [ ] **P8-3** Servers without an LWS challenge get the credential directly, including client credentials
@@ -448,6 +449,21 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   loses the link. Record path, `ETag` and media type beside each, and offer them at the next mount.
 - [x] **Clear-then-write saves upload twice** (P2-R18): a short delay after close merges them. *Done in
   P4-5, for empty files only, so that it delays nothing else.*
+- [x] **Keep the name that was asked for, if the server creates with `PUT`.** LWS defines creating as a `POST`, for
+  which a name is only a hint, and `PUT` for what exists. But it lets a server create what a `PUT` does not find
+  (w3c/lws-protocol#173), and `lws-server` does. There is no way for a server to say so. So:
+  - *A new file or directory is tried with `PUT` and `If-None-Match: *`, which never overwrites anything. If that is
+    refused, it is created with `POST` as before. A server that never creates with `PUT` is asked 3 times at most,
+    and once if it answers `404`, `405` or `501`, as `lwsd` does.*
+  - *What was created has to be in the right container, as its `up` link or the listing says. If not, it is deleted
+    again: URLs need not mirror the hierarchy.*
+  - *Names that end in `.acl`, `.acr`, `.meta` or `.desc` are only ever posted. With a `PUT`, copying a file called
+    `notes.txt.acl` could change who has access to `notes.txt`.*
+  - *The listing is still looked at first, since a file that was moved can have this name at another URL. So this
+    makes creating many files no faster.*
+  - *The tests guard this: of 47 deliberate breakages, 44 were caught at first, and the others after a test was
+    added for each. Checked on 2026-12-19 with the programs and the access rules of P10-1: on `lws-server` all of
+    them work now, vim's backups too, and only a name with a `%` is changed; on `lwsd` everything is as before.*
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
 - [ ] **Copies lose the linkset's links** (C-24), and so do renamed files: send them with the creating
@@ -455,9 +471,10 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 - [ ] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. `mv` of 1001 files took 38 s against the mock; a directory that is renamed here
   is not listed again for each.
-- [ ] **Remember the name that was asked for.** Programs look for a file under the name they gave it, and fail if
-  the server has chosen another. The mount could answer to both for as long as it runs. But `.git` would then work
-  today, and be `r-git` after the next mount. So a lasting place for the names is needed, such as the linkset.
+- [ ] **Remember the name that was asked for,** on servers that only create with `POST`. Programs look for a file
+  under the name they gave it, and fail if the server has chosen another. The mount could answer to both for as long
+  as it runs. But `.git` would then work today, and be `r-git` after the next mount. So a lasting place for the names
+  is needed, such as the linkset.
 - [ ] **Renaming without holding up the drive** on Windows: answer at once, and copy in the background. Failures
   could then only be logged.
 - [ ] **ID tokens can be replayed by a malicious authorization server** (C-23): pin the first one used.
@@ -472,10 +489,11 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   contained job.
 - **WinFsp locks the whole drive** during a rename. One that has to copy holds up everything else for as long
   (measured in P10-3).
-- **Servers change names.** `lws-server` and `lwsd` replace all but the simplest characters, and neither decodes
-  the percent-encoding that `Slug` has for the others (RFC 5023, 9.7.1): `é` becomes `C3-A9` or `C3A9`. `lwsd` also
-  allows no name that begins with a dot. Programs that look for a file under the name they gave it then fail: vim
-  leaves its backups behind, and on `lwsd` git and rsync do not work. The drafts may drop `Slug` altogether.
+- **Servers change names** of what is created with `POST`. `lws-server` and `lwsd` replace all but the simplest
+  characters, and neither decodes the percent-encoding that `Slug` has for the others (RFC 5023, 9.7.1): `é`
+  becomes `C3-A9` or `C3A9`. `lwsd` also allows no name that begins with a dot. Programs that look for a file under
+  the name they gave it then fail: on `lwsd`, vim leaves its backups behind, and git and rsync do not work.
+  `lws-server` keeps names with `PUT`, but for those with a `%`. The drafts do not mention `Slug` any more.
 - **Only two servers were tried,** and one of them has the same author as this client.
 
 ## 8. Out of scope

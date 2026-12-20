@@ -1,11 +1,12 @@
-//! Runs the mock server by hand: `cargo run -p lws-mock [-- port] [flat] [paged] [move] [links] [exposed]`.
+//! Runs the mock server by hand: `cargo run -p lws-mock [-- port] [flat] [paged] [move] [put] [links] [exposed]`.
 //!
 //! - `flat`: URIs that don't mirror the hierarchy, for a folder added and for what is created
 //! - `paged`: lists two members to a page
 //! - `move`: clients may move files and folders, which keep their URIs
+//! - `put`: what a `PUT` does not find is created, with the name it asks for
 //! - `links`, `exposed`: user-defined links, and metadata exposed in listings
 
-use lws_mock::{MockServer, ROOT};
+use lws_mock::{MockServer, PutCreates, ROOT};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
@@ -26,6 +27,9 @@ async fn main() -> std::io::Result<()> {
         s.flat_ids = has("flat");
         if has("move") {
             s.movable = vec!["DataResource", "Container"];
+        }
+        if has("put") {
+            s.put_creates = PutCreates::WhatIsAskedFor;
         }
         s.user_defined_links = has("links");
         s.exposed_metadata = has("exposed");

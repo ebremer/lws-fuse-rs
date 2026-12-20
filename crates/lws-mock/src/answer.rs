@@ -21,7 +21,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::{Map, Value, json};
 
 use crate::moving::linkset_of;
-use crate::{Failure, Resource, Settings, State, lock};
+use crate::{Failure, PutCreates, Resource, Settings, State, lock};
 
 pub const LWS: &str = "https://www.w3.org/ns/lws#";
 const DCTERMS: &str = "http://purl.org/dc/terms/";
@@ -246,7 +246,7 @@ impl State {
         }
         match request.method {
             Method::POST => return self.create(request, path, body, &origin),
-            Method::PUT => return self.replace(request, path, body),
+            Method::PUT => return self.replace(request, path, body, &origin),
             Method::DELETE => return self.delete(request, path),
             Method::GET | Method::HEAD => {}
             _ => return Answer::status(405),
@@ -273,8 +273,7 @@ impl State {
         if !parent.container || self.settings.refuse_post_to.as_deref() == Some(path) {
             return Answer::status(405);
         }
-        self.versions += 1;
-        let number = self.versions;
+        let number = self.versions + 1;
         let container = wants_container(request);
         let mut wanted = text(request, "slug").map_or_else(|| format!("r{number}"), name);
         if self.settings.rename_on_create {
@@ -290,16 +289,56 @@ impl State {
         if self.member(path, &wanted).is_some() || self.resources.contains_key(&id) {
             id = child(&directory, &format!("{wanted}-{number}"), container);
         }
+        self.add_new(request, &id, path, container, body, origin)
+    }
+
+    /// Creates the resource that a `PUT` to `path` did not find.
+    fn create_at(&mut self, request: &Parts, path: &str, body: Bytes, origin: &str) -> Answer {
+        let mut container = path.ends_with('/');
+        if wants_container(request) != container {
+            return Answer::status(400);
+        }
+        let above = path.trim_end_matches('/').rfind('/').unwrap_or(0);
+        let (mut parent, mut id) = (&path[..=above], path.to_owned());
+        match self.settings.put_creates {
+            PutCreates::Nothing => return Answer::status(404),
+            PutCreates::WhatIsAskedFor => {}
+            PutCreates::InTheRoot => {
+                parent = crate::ROOT;
+                id = child(parent, &name(path), container);
+            }
+            PutCreates::OnlyFiles => container = false,
+        }
+        if !self.resources.get(parent).is_some_and(|r| r.container) {
+            return Answer::status(404);
+        }
+        self.add_new(request, &id, parent, container, body, origin)
+    }
+
+    /// Adds a resource at `id` to the container at `parent`.
+    fn add_new(
+        &mut self,
+        request: &Parts,
+        id: &str,
+        parent: &str,
+        container: bool,
+        body: Bytes,
+        origin: &str,
+    ) -> Answer {
+        self.versions += 1;
         let resource = Resource {
             container,
-            parent: Some(path.to_owned()),
+            parent: Some(parent.to_owned()),
             data: if container { Bytes::new() } else { body },
             media_type: text(request, CONTENT_TYPE).unwrap_or_default().to_owned(),
-            version: number,
-            links_version: number,
+            version: self.versions,
+            links_version: self.versions,
             modified: SystemTime::now(),
         };
-        let mut answer = resource.describe(Answer::status(201), &id, &self.settings, origin);
+        let mut answer = resource.describe(Answer::status(201), id, &self.settings, origin);
+        if !self.settings.links_on_creation {
+            answer.headers.remove(LINK);
+        }
         if !self.settings.omit_location {
             let elsewhere = self.settings.location_origin.as_deref().unwrap_or_default();
             answer = answer.header(LOCATION, format!("{elsewhere}{id}"));
@@ -307,13 +346,14 @@ impl State {
         if !self.settings.etag_on_writes {
             answer.headers.remove(ETAG);
         }
-        self.resources.insert(id.clone(), resource);
-        self.created.push(id);
+        self.resources.insert(id.to_owned(), resource);
+        self.created.push(id.to_owned());
+        self.stored.push(id.to_owned());
         answer
     }
 
     /// Replaces the content of the resource at `path`.
-    fn replace(&mut self, request: &Parts, path: &str, body: Bytes) -> Answer {
+    fn replace(&mut self, request: &Parts, path: &str, body: Bytes, origin: &str) -> Answer {
         if let Some(status) = self.settings.write_status {
             return Answer::status(status);
         }
@@ -325,7 +365,7 @@ impl State {
             return Answer::status(412);
         }
         let Some(resource) = current else {
-            return Answer::status(404); // only a POST creates
+            return self.create_at(request, path, body, origin);
         };
         if resource.container {
             return Answer::status(409);
@@ -338,6 +378,7 @@ impl State {
         resource.media_type = text(request, CONTENT_TYPE).unwrap_or_default().to_owned();
         resource.version = self.versions;
         resource.modified = SystemTime::now();
+        self.stored.push(path.to_owned());
         let answer = Answer::status(204);
         if self.settings.etag_on_writes {
             answer.header(ETAG, resource.etag())

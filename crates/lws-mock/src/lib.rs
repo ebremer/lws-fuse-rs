@@ -6,7 +6,8 @@
 //!   storage;
 //! - a data resource is served whole or by `Range`;
 //! - `POST` to a container creates a resource in it, named after the `Slug`; `PUT` only replaces the
-//!   content of an existing one; `DELETE` refuses a container with members; both honor `If-Match`;
+//!   content of an existing one, unless [`PutCreates`] says more; `DELETE` refuses a container with
+//!   members; both honor `If-Match`;
 //! - `<resource>.meta` is the linkset of a resource. Where the server lets clients move resources, a
 //!   JSON Patch of its `up` link does that;
 //! - `/storage` is the storage description, whose `StorageRoot` is `/alice/`.
@@ -109,12 +110,16 @@ pub struct Settings {
     pub flat_ids: bool,
     /// Choose another name than the `Slug` for a created resource: `<slug>-srv`.
     pub rename_on_create: bool,
-    /// Leave the `Location` out of the answer to a `POST`.
+    /// What to do with a `PUT` to where nothing is.
+    pub put_creates: PutCreates,
+    /// Leave the `Location` out of the answer when something is created.
     pub omit_location: bool,
     /// Put this origin in front of the `Location` of created resources.
     pub location_origin: Option<String>,
     /// Send an `ETag` on answers to `POST` and `PUT`; LWS only requires one on `GET` and `HEAD`.
     pub etag_on_writes: bool,
+    /// Send links on the answer when something is created. LWS requires them after a `POST`.
+    pub links_on_creation: bool,
     /// Answer every `POST` and `PUT` with this status, and store nothing.
     pub write_status: Option<u16>,
     /// Refuse with `428` a `PUT` that does not say which version it replaces.
@@ -165,9 +170,11 @@ impl Default for Settings {
             storage_link: None,
             flat_ids: false,
             rename_on_create: false,
+            put_creates: PutCreates::Nothing,
             omit_location: false,
             location_origin: None,
             etag_on_writes: true,
+            links_on_creation: true,
             write_status: None,
             versions_required: false,
             delete_status: None,
@@ -179,6 +186,19 @@ impl Default for Settings {
             verbose: false,
         }
     }
+}
+
+/// What a `PUT` creates where nothing is. LWS leaves that to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutCreates {
+    /// Nothing: it is answered with `404`.
+    Nothing,
+    /// What it asks for, in the container that the URI says.
+    WhatIsAskedFor,
+    /// The same, but in the root container and with a URI there, whatever it asks for.
+    InTheRoot,
+    /// A data resource, even if it asks for a container.
+    OnlyFiles,
 }
 
 /// How a request fails, instead of being answered.
@@ -226,6 +246,8 @@ struct State {
     versions: u64,
     /// The paths of the resources created over HTTP.
     created: Vec<String>,
+    /// The path of each resource whose content was stored over HTTP, once for each time.
+    stored: Vec<String>,
     /// The present paths of the resources that a move has given another.
     renamed: BTreeMap<String, String>,
     last_patch: Option<Value>,
@@ -399,11 +421,9 @@ impl MockServer {
         self.state().created.clone()
     }
 
-    /// How often content was sent for the resource at `path`: the `PUT`s to it, and the `POST` that
-    /// created it.
+    /// How often the content of the resource at `path` was stored.
     pub fn uploads(&self, path: &str) -> usize {
-        let created = self.created().iter().filter(|p| *p == path).count();
-        created + self.count(&format!("PUT {path}"))
+        self.state().stored.iter().filter(|p| *p == path).count()
     }
 
     /// The path of the member of the container at `container` that is called `name`, if there is one.

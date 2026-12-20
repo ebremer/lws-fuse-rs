@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use common::{Mounted, PATIENCE, lws_fuse, pattern, requested};
-use lws_mock::{Failure, MockServer, ROOT};
+use lws_mock::{Failure, MockServer, PutCreates, ROOT};
 
 /// How a `:` is shown, which Windows does not allow in a name.
 const COLON: char = if cfg!(windows) { '\u{f03a}' } else { ':' };
@@ -199,6 +199,33 @@ async fn files_are_saved_with_one_upload_each() {
     std::fs::copy(&local, &file).unwrap();
     saved(&long);
     assert!(mounted.saved().is_empty());
+}
+
+/// Programs look for a file under the name that they have given it.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_are_kept_if_the_server_creates_with_put() {
+    let server = MockServer::start().await;
+    server.set(|s| {
+        s.put_creates = PutCreates::WhatIsAskedFor;
+        s.rename_on_create = true; // whatever else it creates
+    });
+    let mounted = Mounted::new(&server.root(), &[]);
+    let path = |name: &str| mounted.path(name);
+    std::fs::create_dir(path("My docs")).unwrap();
+    for name in ["caf\u{e9} (1).txt", "100%.txt", ".hidden", "notes.txt~"] {
+        let (new, old) = (path("My docs").join(name), path("My docs/old"));
+        std::fs::write(&new, name).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), name);
+        std::fs::rename(&new, &old).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), name);
+    }
+    std::fs::rename(path("My docs"), path("Others")).unwrap();
+    let names = std::fs::read_dir(path("Others")).unwrap();
+    assert_eq!(names.count(), 4);
+    let url = "/alice/Others/caf%C3%A9%20(1).txt";
+    assert_eq!(server.text(url).as_deref(), Some("caf\u{e9} (1).txt"));
+    assert_eq!(server.count_method("POST"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -438,7 +465,7 @@ async fn nothing_is_lost_if_the_last_uploads_are_cut_short() {
             (None, Some(file))
         };
         if closed {
-            requested(&server, "POST /alice/").await; // as part of closing the file, for which unmounting waits
+            requested(&server, "PUT /alice/open.txt").await; // as part of closing the file, for which unmounting waits
         }
         mounted.interrupt();
         let started = Instant::now();

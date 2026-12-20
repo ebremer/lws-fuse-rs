@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{LONG, MOMENT, Mounted, arrives, kind, path, requested};
 use lws_fuse_core::vfs::Position;
 use lws_fuse_core::{ErrorKind, Result};
-use lws_mock::{Failure, MockServer};
+use lws_mock::{Failure, MockServer, PutCreates};
 use serde_json::json;
 
 /// Long enough for something to happen while the server takes its time to answer.
@@ -54,26 +54,30 @@ async fn everything(vfs: &Mounted) -> Vec<String> {
 
 #[tokio::test]
 async fn a_file_is_copied_and_then_deleted() {
-    let server = MockServer::start().await;
-    server.put_file("/alice/a.txt", "content");
-    let vfs = Mounted::of(&server);
-    assert_eq!(vfs.size("/a.txt").await, Some(7));
-    assert_eq!(vfs.size("/b.ttl").await, None);
-    assert_eq!(rename(&vfs, "/a.txt", "/b.ttl").await.unwrap(), "/b.ttl");
-    let expected = ["GET /alice/", "GET /alice/a.txt", "POST /alice/"];
-    let requests = server.requests();
-    assert_eq!(requests[..3], expected);
-    assert_eq!(requests.last().unwrap(), "DELETE /alice/a.txt");
-    assert_eq!(requests.len(), 4, "{requests:?}");
+    for put_creates in [PutCreates::Nothing, PutCreates::WhatIsAskedFor] {
+        let server = MockServer::start().await;
+        server.set(|s| s.put_creates = put_creates);
+        server.put_file("/alice/a.txt", "content");
+        let vfs = Mounted::of(&server);
+        assert_eq!(vfs.size("/a.txt").await, Some(7));
+        assert_eq!(vfs.size("/b.ttl").await, None);
+        assert_eq!(rename(&vfs, "/a.txt", "/b.ttl").await.unwrap(), "/b.ttl");
+        let mut expected = vec!["GET /alice/", "GET /alice/a.txt", "PUT /alice/b.ttl"];
+        if put_creates == PutCreates::Nothing {
+            expected.push("POST /alice/");
+        }
+        expected.push("DELETE /alice/a.txt");
+        assert_eq!(server.requests(), expected);
 
-    // At once, although both were looked at just before.
-    assert_eq!(vfs.size("/a.txt").await, None);
-    assert_eq!(vfs.size("/b.ttl").await, Some(7));
-    assert_eq!(vfs.names("/").await, ["b.ttl"]);
-    assert_eq!(vfs.shown("/b.ttl").await, "content");
-    let media_type = server.media_type("/alice/b.ttl");
-    assert_eq!(media_type.as_deref(), Some("text/turtle"), "guessed again");
-    assert_eq!(vfs.copies(), 0);
+        // At once, although both were looked at just before.
+        assert_eq!(vfs.size("/a.txt").await, None);
+        assert_eq!(vfs.size("/b.ttl").await, Some(7));
+        assert_eq!(vfs.names("/").await, ["b.ttl"]);
+        assert_eq!(vfs.shown("/b.ttl").await, "content");
+        let media_type = server.media_type("/alice/b.ttl");
+        assert_eq!(media_type.as_deref(), Some("text/turtle"), "guessed again");
+        assert_eq!(vfs.copies(), 0);
+    }
 }
 
 #[tokio::test]
@@ -94,7 +98,12 @@ async fn a_file_that_replaces_another_only_replaces_its_content() {
     let vfs = Mounted::of(&server);
     vfs.save_new("/data.tmp", "<a> <b> 2 .").await.unwrap();
     assert_eq!(rename(&vfs, "/data.tmp", "/data").await.unwrap(), "/data");
-    let expected = ["POST /alice/", "PUT /alice/data", "DELETE /alice/data.tmp"];
+    let expected = [
+        "PUT /alice/data.tmp",
+        "POST /alice/",
+        "PUT /alice/data",
+        "DELETE /alice/data.tmp",
+    ];
     assert_eq!(changes(&server), expected);
     assert_eq!(server.text("/alice/data").as_deref(), Some("<a> <b> 2 ."));
     let media_type = server.media_type("/alice/data");
@@ -182,7 +191,7 @@ async fn a_file_can_be_given_the_name_that_the_server_is_giving_it() {
     });
     closed.unwrap();
     assert_eq!(renamed.unwrap(), "/a.txt-srv");
-    assert_eq!(changes(&server), ["POST /alice/"]);
+    assert_eq!(changes(&server), ["PUT /alice/a.txt", "POST /alice/"]);
     assert_eq!(everything(&vfs).await, ["/a.txt-srv=content"]);
 }
 
@@ -266,7 +275,7 @@ async fn a_new_file_is_uploaded_to_where_it_is_by_then() {
     assert_eq!(server.created(), ["/alice/a.txt"]);
     let media_type = server.media_type("/alice/a.txt");
     assert_eq!(media_type.as_deref(), Some("text/plain"));
-    assert_eq!(changes(&server), ["POST /alice/"]);
+    assert_eq!(changes(&server), ["PUT /alice/a.txt", "POST /alice/"]);
 
     // In the place of one that the server has.
     let file = vfs.create(path("/b.tmp")).await.unwrap();
@@ -274,7 +283,7 @@ async fn a_new_file_is_uploaded_to_where_it_is_by_then() {
     rename(&vfs, "/b.tmp", "/a.txt").await.unwrap();
     assert_eq!(vfs.shown("/a.txt").await, "another");
     vfs.close(&file).await.unwrap();
-    assert_eq!(changes(&server), ["POST /alice/", "PUT /alice/a.txt"]);
+    assert_eq!(changes(&server)[2..], ["PUT /alice/a.txt"]);
     assert_eq!(server.text("/alice/a.txt").as_deref(), Some("another"));
 }
 
@@ -574,7 +583,7 @@ async fn without_an_answer_to_the_deletion_the_copy_stays() {
     let vfs = Mounted::of(&server);
     assert_eq!(vfs.size("/a.txt").await, Some(1));
     assert_eq!(vfs.size("/b.txt").await, None);
-    server.fail_after(2, Failure::Status(500));
+    server.fail_after(3, Failure::Status(500)); // one more, as the server first shows how it creates
     let failed = rename(&vfs, "/a.txt", "/b.txt").await.map(drop);
     assert_eq!(kind(failed), Some(ErrorKind::Io));
     assert_eq!(server.count("DELETE /alice/a.txt"), 1);

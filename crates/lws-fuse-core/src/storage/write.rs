@@ -16,6 +16,7 @@ use tokio::io::AsyncReadExt;
 use tracing::{debug, warn};
 
 use super::Storage;
+use super::creating::Put;
 use super::moving::status;
 use super::request::Twice;
 use crate::path::name_of;
@@ -64,6 +65,12 @@ pub(crate) enum New<'a> {
         source: &'a Path,
         media_type: &'a str,
     },
+}
+
+impl New<'_> {
+    pub(super) fn is_directory(self) -> bool {
+        matches!(self, New::Directory)
+    }
 }
 
 impl Storage {
@@ -192,14 +199,33 @@ impl Storage {
         Ok(self.create(path, New::Directory).await?.path)
     }
 
-    /// Creates a resource with a `POST` to the container above it. The name is only a hint to the
-    /// server, which has the last word. It chooses another if there is something with this name, so this
-    /// is only for names that are certainly not taken.
+    /// Creates a resource, which has the name that was asked for if the server creates with `PUT`. If it
+    /// does not, the server has the last word. It chooses another name if there is something with this
+    /// one, so this is only for names that are certainly not taken.
     pub(crate) async fn create(&self, path: &StoragePath, new: New<'_>) -> Result<Stored> {
         let Some((parent, name)) = path.split() else {
             return Err(exists(path));
         };
         let container = &self.container_url(&parent).await?;
+        let mut refused = None;
+        if let Some(url) = self.url_to_put(container, name, new.is_directory()) {
+            match self.put_new(path, container, &url, new).await? {
+                Put::Created(url, etag) => return Ok(self.settled(path, new, url, etag).await),
+                Put::Refused(status) => refused = Some(status),
+            }
+        }
+        let stored = self.post_new(path, container, new).await?;
+        if let Some(status) = refused {
+            self.put_was_refused(status);
+        }
+        Ok(stored)
+    }
+
+    /// Creates `path` with a `POST` to the `container` it is in. The name is only a hint for that.
+    async fn post_new(&self, path: &StoragePath, container: &Url, new: New<'_>) -> Result<Stored> {
+        let Some((parent, name)) = path.split() else {
+            return Err(exists(path));
+        };
         let post = || async {
             let sent = Arc::default();
             let request = match new {
@@ -232,7 +258,6 @@ impl Storage {
                 });
             }
         };
-        let is_directory = matches!(new, New::Directory);
         let (url, etag) = match created {
             Ok(created) if self.is_ours(&created.location) => {
                 (created.location, created.metadata.etag)
@@ -241,7 +266,7 @@ impl Storage {
                 // Not followed to another origin, where requests would take the credentials along.
                 let Some(member) = self.member(path).await.unwrap_or_default() else {
                     return match unknown {
-                        Err(e) if is_directory => Err(e),
+                        Err(e) if new.is_directory() => Err(e),
                         _ => {
                             warn!("The server does not say where in the storage it put {path}");
                             Ok(Stored {
@@ -254,20 +279,31 @@ impl Storage {
                 (member.url, None)
             }
         };
-        let chosen = name_of(&url).and_then(|name| parent.child(&name).ok());
+        Ok(self.settled(path, new, url, etag).await)
+    }
+
+    /// Notes that what was to be created at `path` is now at `url`, which says what it is called.
+    async fn settled(
+        &self,
+        path: &StoragePath,
+        new: New<'_>,
+        url: Url,
+        etag: Option<String>,
+    ) -> Stored {
+        let chosen = name_of(&url).and_then(|name| path.split()?.0.child(&name).ok());
         let chosen = chosen.unwrap_or_else(|| path.clone());
         if chosen != *path {
             warn!("The server chose another name for {path}: {chosen}");
         }
-        self.tree.place(&chosen, url.clone(), is_directory);
-        Ok(Stored {
+        self.tree.place(&chosen, url.clone(), new.is_directory());
+        Stored {
             path: chosen,
-            etag: if is_directory {
+            etag: if new.is_directory() {
                 None
             } else {
                 self.etag_after(&url, etag).await
             },
-        })
+        }
     }
 
     /// The `ETag` after a change, which the answer has to state for a `GET` or `HEAD` only. Without it
@@ -347,7 +383,7 @@ impl Storage {
 
     /// Makes a request with a streamed body, and once more if it was refused for want of a token, or of
     /// another one, and there is one. With a body that it can send again, `lws-client` does that itself.
-    async fn with_valid_token<T, F, A>(&self, mut attempt: F) -> Result<T>
+    pub(super) async fn with_valid_token<T, F, A>(&self, mut attempt: F) -> Result<T>
     where
         F: FnMut() -> A,
         A: Future<Output = Result<T>>,
@@ -393,14 +429,14 @@ impl Storage {
     }
 }
 
-fn exists(path: &StoragePath) -> Error {
+pub(super) fn exists(path: &StoragePath) -> Error {
     let message = format!("there is something at {path} already");
     Error::new(ErrorKind::Exists, message)
 }
 
 /// The content of the local file `source` as a request's body, and its length. Each piece sent is
 /// counted in `sent`.
-async fn content(source: &Path, sent: &Arc<AtomicU64>) -> Result<(Body, u64)> {
+pub(super) async fn content(source: &Path, sent: &Arc<AtomicU64>) -> Result<(Body, u64)> {
     let failed = |e: io::Error| Error::local("cannot read the local copy to upload", &e);
     let file = File::open(source).await.map_err(failed)?;
     let length = file.metadata().await.map_err(failed)?.len();

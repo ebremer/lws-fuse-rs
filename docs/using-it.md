@@ -21,7 +21,7 @@ otherwise act in your name.
 | list a directory | list the container, page by page |
 | open and read a file | send the parts that are read, and more and more ahead while you go on |
 | save a file | replace it as a whole, when the program closes it |
-| create a file or a directory | create it in the container, and please use this name |
+| create a file or a directory | create it under this name; if the server does not do that, in the container, and please use this name |
 | delete it | delete it; a directory only if it is empty |
 | move it to another directory | change where it is, if the server offers that; otherwise as for a new name |
 | give it a new name | store a copy under that name, and delete the original |
@@ -51,12 +51,16 @@ This needs a server that sends strong `ETag`s, which LWS wants of them. Without 
 
 ## Names
 
-- **The server chooses.** LWS only lets a client suggest a name. If a new file gets another, it is shown under that
-  one, and lws-fuse says so. Many servers replace spaces and all but the simplest characters: `My notes.txt` can
-  become `My-notes.txt`.
+- **Some servers keep the name you give, others choose one.** LWS only says how to suggest a name (`POST`), but a
+  server may also create a file just where it is asked to (`PUT`). lws-fuse tries that first. `lws-server` does it, for
+  one.
+- **If the server chooses,** a new file may get another name. It is shown under that one, and lws-fuse says so. Many
+  servers replace spaces and all but the simplest characters: `My notes.txt` can become `My-notes.txt`.
 - That confuses programs that look for a file under the name they gave it. Some make one with a special name first
   and rename it then. So if a server does not allow names like `notes.txt~`, vim leaves its backup copies behind,
   and if it allows none that begin with a dot, `git` and `rsync` do not work there.
+- **Names that end in `.acl`, `.acr`, `.meta` or `.desc`** are only ever suggested. Servers keep access rules and
+  other things about a file under such names, and a file there could change who has access.
 - **Upper and lower case are different,** on Windows too.
 - **Windows does not allow** `: * ? " < > | \` in names, nor a space or a dot at the end. They are shown as similar
   looking characters of a private range, as with other programs that use WinFsp, and are the right ones on the server.
