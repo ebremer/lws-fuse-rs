@@ -48,6 +48,7 @@ async fn a_change_begins_with_what_the_server_has() {
     let server = MockServer::start().await;
     server.put_file("/alice/h.txt", "hello world");
     let vfs = Mounted::of(&server);
+    vfs.size("/h.txt").await; // as systems do before they open a file
     let file = vfs.open(path("/h.txt"));
     let mut written = 0;
     for (offset, data) in [(0, "J"), (6, "W")] {
@@ -266,14 +267,14 @@ async fn an_old_handle_does_not_show_what_it_has_read_before() {
 #[tokio::test]
 async fn what_is_written_through_an_old_handle_is_uploaded_by_itself() {
     let server = MockServer::start().await;
-    let vfs = Mounted::of(&server);
+    let vfs = Mounted::with(&server, MOMENT * 5, LONG);
     vfs.save_new("/f.txt", "theirs").await.unwrap();
     let old = vfs.open(path("/f.txt"));
     vfs.close(&old).await.unwrap();
     vfs.save("/f.txt", "in memory").await.unwrap();
     let uploads = server.uploads("/alice/f.txt");
     for (at, data) in [(0, b"I"), (3, b"M")] {
-        tokio::time::sleep(MOMENT / 4).await; // once it is done with that
+        tokio::time::sleep(MOMENT).await; // in which it could upload the one before
         let write = vfs.vfs.write(&old, Position::Within(at), data);
         assert_eq!(write.await.unwrap(), 1);
     }

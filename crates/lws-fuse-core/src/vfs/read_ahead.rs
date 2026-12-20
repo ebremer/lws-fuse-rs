@@ -37,6 +37,32 @@ impl Block {
     }
 }
 
+/// The same for what is fetched into a local copy: how much at a time.
+#[derive(Debug, Default)]
+pub(super) struct Window {
+    /// Where the next fetch begins, if it goes on in sequence.
+    next: u64,
+    size: usize,
+}
+
+impl Window {
+    /// How much to fetch from `offset` on, at least.
+    pub(super) fn at(&mut self, offset: u64) -> usize {
+        let goes_on = offset == self.next && self.size > 0;
+        self.size = if goes_on {
+            (self.size * 2).min(LAST_WINDOW)
+        } else {
+            FIRST_WINDOW
+        };
+        self.size
+    }
+
+    /// Notes up to where it has been fetched.
+    pub(super) fn ends(&mut self, end: u64) {
+        self.next = end;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ReadAhead {
     /// What was last fetched.
@@ -111,6 +137,7 @@ impl ReadAhead {
         Ok(RangeRead {
             data: data[from..to].to_vec(),
             range_ignored: false,
+            etag: None,
         })
     }
 }
@@ -121,6 +148,22 @@ mod tests {
     use std::cell::RefCell;
 
     const SIZE: usize = 3 * 1024 * 1024;
+
+    #[test]
+    fn more_is_fetched_at_a_time_as_long_as_it_goes_on() {
+        let mut window = Window::default();
+        assert_eq!(window.at(0), FIRST_WINDOW);
+        window.ends(100);
+        assert_eq!(window.at(100), FIRST_WINDOW * 2);
+        window.ends(200);
+        assert_eq!(window.at(200), FIRST_WINDOW * 4);
+        assert_eq!(window.at(300), FIRST_WINDOW, "elsewhere");
+        for at in 1..20 {
+            window.ends(at);
+            window.at(at);
+        }
+        assert_eq!(window.at(19), LAST_WINDOW);
+    }
 
     /// A file on a server, and the ranges fetched of it.
     struct Server {
@@ -144,6 +187,7 @@ mod tests {
                 Ok(RangeRead {
                     data: self.file[from..to].to_vec(),
                     range_ignored: false,
+                    etag: None,
                 })
             };
             let read = ahead.read(offset as u64, length, fetch).await.unwrap();
@@ -222,6 +266,7 @@ mod tests {
                 Ok(RangeRead {
                     data: vec![1, 2, 3, 4, 5, 6],
                     range_ignored: true,
+                    etag: None,
                 })
             };
             let read = ahead.read(0, 4, fetch).await.unwrap();

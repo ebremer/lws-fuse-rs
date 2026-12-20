@@ -1,7 +1,10 @@
-//! Which bytes of a file have been changed here.
+//! Which bytes of a file have been changed here, and which of them are here at all.
 //!
-//! The server may take just those, instead of the whole file. So what is not among them has to be the same on
-//! the server, and in the same place. Where that is not certain, a byte counts as changed, which does no harm.
+//! The server may take just those that have changed, instead of the whole file. So what is not among them has to be
+//! the same on the server, and in the same place. Where that is not certain, a byte counts as changed, which does no
+//! harm.
+//!
+//! For those that are missing here, it is the other way round: what is not certain to be missing is not.
 
 use std::collections::BTreeMap;
 
@@ -30,13 +33,71 @@ impl Default for Parts {
     }
 }
 
-impl Parts {
-    /// All of the file, however long it is.
-    fn everything() -> Self {
+/// Exactly these, even if they are next to each other.
+impl FromIterator<(u64, u64)> for Parts {
+    fn from_iter<I: IntoIterator<Item = (u64, u64)>>(parts: I) -> Self {
+        let parts = parts.into_iter().filter(|(from, to)| from < to);
         Self {
-            ends: BTreeMap::from([(0, u64::MAX)]),
+            ends: parts.collect(),
             gap: GAP,
         }
+    }
+}
+
+impl Parts {
+    /// All of the file, however long it is.
+    pub fn everything() -> Self {
+        Self::from_iter([(0, u64::MAX)])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// How many there are.
+    pub fn number(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Takes out exactly the bytes from `from` up to `to`.
+    pub fn remove(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        while let Some((&start, &end)) = self.ends.range(..to).next_back() {
+            if end <= from {
+                break;
+            }
+            self.ends.remove(&start);
+            if to < end {
+                self.ends.insert(to, end);
+            }
+            if start < from {
+                self.ends.insert(start, from);
+            }
+        }
+    }
+
+    /// What there is of them from `from` up to `to`.
+    pub fn between(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, u64)> {
+        // The last one that begins before can reach into it.
+        let before = self.ends.range(..from).next_back();
+        let first = before.map_or(from, |(&start, _)| start);
+        let there = self.ends.range(first..to.max(first));
+        let there = there.map(move |(&start, &end)| (start.max(from), end.min(to)));
+        there.filter(|(from, to)| from < to)
+    }
+
+    /// Everything in the first `length` bytes but them.
+    pub fn others(&self, length: u64) -> Vec<(u64, u64)> {
+        let (mut others, mut at) = (Vec::new(), 0);
+        for (from, to) in self.within(length).chain([(length, length)]) {
+            if at < from {
+                others.push((at, from));
+            }
+            at = to;
+        }
+        others
     }
 
     fn add(&mut self, mut from: u64, mut to: u64) {
@@ -96,6 +157,15 @@ impl Changes {
             all: Parts::everything(),
             later: (0, Parts::default()),
         }
+    }
+
+    /// The same, but of these it is known that they are as on the server.
+    pub fn everything_but(unchanged: &Parts) -> Self {
+        let mut changes = Self::everything();
+        for (from, to) in unchanged.within(u64::MAX) {
+            changes.all.remove(from, to);
+        }
+        changes
     }
 
     /// Of a file that is as the server has it.
@@ -183,6 +253,69 @@ mod tests {
         }
         let everything: Vec<_> = Parts::everything().within(7).collect();
         assert_eq!(everything, [(0, 7)]);
+    }
+
+    #[test]
+    fn exactly_what_is_taken_out_is_not_there_any_more() {
+        let before = || Parts::from_iter([(10, 20), (20, 30), (40, 50)]);
+        for (taken, expected) in [
+            ((0, 10), &[(10, 20), (20, 30), (40, 50)][..]),
+            ((0, 11), &[(11, 20), (20, 30), (40, 50)]),
+            ((12, 13), &[(10, 12), (13, 20), (20, 30), (40, 50)]),
+            ((10, 20), &[(20, 30), (40, 50)]),
+            ((15, 45), &[(10, 15), (45, 50)]),
+            ((30, 40), &[(10, 20), (20, 30), (40, 50)]),
+            ((49, 99), &[(10, 20), (20, 30), (40, 49)]),
+            ((0, u64::MAX), &[]),
+            ((15, 15), &[(10, 20), (20, 30), (40, 50)]),
+            ((15, 12), &[(10, 20), (20, 30), (40, 50)]),
+        ] {
+            let mut parts = before();
+            parts.remove(taken.0, taken.1);
+            assert_eq!(all(&parts), expected, "{taken:?}");
+        }
+    }
+
+    #[test]
+    fn parts_and_the_others_make_the_whole() {
+        let parts = Parts::from_iter([(0, 5), (10, 20), (30, 40)]);
+        for (length, expected) in [
+            (0, &[][..]),
+            (5, &[]),
+            (7, &[(5, 7)]),
+            (15, &[(5, 10)]),
+            (30, &[(5, 10), (20, 30)]),
+            (50, &[(5, 10), (20, 30), (40, 50)]),
+        ] {
+            assert_eq!(parts.others(length), expected, "{length}");
+        }
+        assert_eq!(Parts::default().others(9), [(0, 9)]);
+        assert_eq!(Parts::everything().others(9), []);
+    }
+
+    #[test]
+    fn parts_are_found_where_somebody_looks_for_them() {
+        let parts = Parts::from_iter([(10, 20), (30, 40)]);
+        for (looked, expected) in [
+            ((0, 10), &[][..]),
+            ((0, 11), &[(10, 11)]),
+            ((12, 15), &[(12, 15)]),
+            ((19, 31), &[(19, 20), (30, 31)]),
+            ((20, 30), &[]),
+            ((0, 99), &[(10, 20), (30, 40)]),
+            ((40, 99), &[]),
+            ((15, 15), &[]),
+            ((15, 12), &[]),
+        ] {
+            let found: Vec<_> = parts.between(looked.0, looked.1).collect();
+            assert_eq!(found, expected, "{looked:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_missing_has_not_changed() {
+        let changes = Changes::everything_but(&Parts::from_iter([(5, 10), (12, 20)]));
+        assert_eq!(all(changes.all()), [(0, 5), (10, 12), (20, u64::MAX)]);
     }
 
     /// Nothing that was changed may be forgotten, however many places it is in.

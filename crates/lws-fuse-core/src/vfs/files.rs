@@ -14,8 +14,9 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info, warn};
 
-use super::journal::LocalFile;
-use super::open_file::{OpenFile, Pending, Position, Rescued, State, are_equal};
+use super::journal::{LocalFile, Unsent};
+use super::open_file::{OpenFile, Pending, Position, Rescued, State};
+use super::partial::LocalCopy;
 use super::read_ahead::ReadAhead;
 use super::recovery::{self, Note};
 use super::{Info, Vfs, media_type};
@@ -167,9 +168,17 @@ impl Vfs {
         if whole {
             self.load(&file.open).await?;
         }
-        let copied = file.open.state().read(offset, length);
-        if let Some(read) = copied {
-            return read.map_err(|e| local(&file.path(), &e));
+        loop {
+            {
+                let state = file.open.state();
+                if state.missing(offset, length).is_none() {
+                    match state.read(offset, length) {
+                        Some(read) => return read.map_err(|e| local(&state.path, &e)),
+                        None => break,
+                    }
+                }
+            }
+            self.fetch(&file.open, offset, length).await?;
         }
         let mut path = on_server(&file.open)?;
         loop {
@@ -245,30 +254,37 @@ impl Vfs {
     ) -> Result<T> {
         let open = &file.open;
         let is_late = file.closed.load(Ordering::Relaxed);
-        let mut state = loop {
-            if needs_copy {
-                self.load(open).await?;
-            }
-            let mut files = self.files();
-            if is_late && files.is_closed(open) {
-                if open.state().is_gone() {
-                    let message = format!(
-                        "{} has been changed on the server as well, so no more changes are made to it",
-                        file.path()
-                    );
-                    return Err(Error::new(ErrorKind::Changed, message));
+        let (made, has_many_gaps) = {
+            let mut state = loop {
+                if needs_copy {
+                    self.load(open).await?;
                 }
-                files.take_back(open);
-            }
-            let state = open.state();
-            if !needs_copy || state.length().is_some() {
-                break state;
-            }
-            // Somebody has just opened it, and begins with what the server has.
+                let mut files = self.files();
+                if is_late && files.is_closed(open) {
+                    if open.state().is_gone() {
+                        let message = format!(
+                            "{} has been changed on the server as well, so no more changes are made to it",
+                            file.path()
+                        );
+                        return Err(Error::new(ErrorKind::Changed, message));
+                    }
+                    files.take_back(open);
+                }
+                let state = open.state();
+                if !needs_copy || state.length().is_some() {
+                    break state;
+                }
+                // Somebody has just opened it, and begins with what the server has.
+            };
+            file.changed.store(true, Ordering::Relaxed);
+            let made = make(&mut state).map_err(|e| local(&state.path, &e));
+            (made, state.has_many_gaps())
         };
-        file.changed.store(true, Ordering::Relaxed);
-        let made = make(&mut state).map_err(|e| local(&state.path, &e));
-        drop(state);
+        if has_many_gaps {
+            if let Err(e) = self.complete(open).await {
+                debug!("Cannot complete the local copy of {}: {e}", file.path());
+            }
+        }
         if is_late {
             self.upload_later(open, self.options.empty_delay); // unless somebody has it open, who will close it
         }
@@ -294,9 +310,15 @@ impl Vfs {
         }
         let mut path = on_server(open)?;
         loop {
-            let file = LocalFile::new(&self.spool).map_err(|e| local(&path, &e))?;
-            let found = self.storage.download(&path, file.path()).await?;
-            let Some(found) = found else {
+            let begun = match self.without_content(open, &path).await {
+                None => {
+                    let file = LocalFile::new(&self.spool).map_err(|e| local(&path, &e))?;
+                    let found = self.storage.download(&path, file.path()).await?;
+                    found.map(|found| (LocalCopy::whole(file, found.length), found))
+                }
+                begun => begun,
+            };
+            let Some((copy, found)) = begun else {
                 // To go on with an empty file instead would lose what was in it.
                 let renamed = self.renamed_since(open, &path).await;
                 path = renamed.ok_or_else(|| not_found(&path))?;
@@ -304,7 +326,7 @@ impl Vfs {
             };
             let mut state = open.state();
             if state.path == path {
-                state.load(file, found);
+                state.load(copy, found);
                 return Ok(());
             }
             // Renamed meanwhile, and this is a version of what was there before.
@@ -460,22 +482,13 @@ impl Vfs {
 
     async fn store_now(&self, open: &Arc<OpenFile>, pending: Pending) -> Result<()> {
         let pending = open.state().still_pending(pending);
-        let Some(pending) = pending else {
+        let Some(mut pending) = pending else {
             return Ok(());
         };
         let media_type = self.media_type(&pending).await;
-        let (path, file) = (&pending.path, pending.file.path());
-        let stored = match self.patch(&pending, &media_type).await {
-            Ok(Some(stored)) => Ok(stored),
-            Ok(None) => {
-                let expected = &pending.expected;
-                let stored = self.storage.upload(path, file, &media_type, expected);
-                stored.await
-            }
-            Err(e) => Err(e),
-        };
+        let stored = self.send(open, &mut pending, &media_type).await;
         let stored = match stored {
-            Err(e) if is_conflict(&e) => self.unless_stored(path, &pending.file, e).await,
+            Err(e) if is_conflict(&e) => self.unless_stored(&pending.path, &pending.copy, e).await,
             stored => stored,
         };
         let stored = stored.inspect_err(|_| open.state().failures += 1)?;
@@ -486,17 +499,48 @@ impl Vfs {
         Ok(())
     }
 
+    /// Uploads only the changes, or else the whole file.
+    async fn send(
+        &self,
+        open: &OpenFile,
+        pending: &mut Pending,
+        media_type: &str,
+    ) -> Result<Stored> {
+        if let Some(stored) = self.patch(open, pending, media_type).await? {
+            return Ok(stored);
+        }
+        if !pending.copy.is_whole() {
+            self.complete_pending(open, pending).await?;
+        }
+        let (path, file) = (&pending.path, pending.copy.file.path());
+        let stored = self
+            .storage
+            .upload(path, file, media_type, &pending.expected);
+        stored.await
+    }
+
     /// Has the server change only what is different in a file, if it can do that, and if much is saved by it.
     /// `None` if the whole file is to be uploaded instead.
-    async fn patch(&self, pending: &Pending, media_type: &str) -> Result<Option<Stored>> {
-        let Expected::Version(etag) = &pending.expected else {
+    async fn patch(
+        &self,
+        open: &OpenFile,
+        pending: &mut Pending,
+        media_type: &str,
+    ) -> Result<Option<Stored>> {
+        let length = pending.copy.length;
+        if !matches!(pending.expected, Expected::Version(_)) {
             return Ok(None); // nobody knows what it would be applied to
-        };
-        let (path, length) = (&pending.path, pending.length);
-        if !pending.changed.are_worth_it(length) {
+        }
+        if pending.copy.is_whole() && !pending.changed.are_worth_it(length) {
             return Ok(None);
         }
-        let Some(window) = self.storage.can_patch(path, media_type).await else {
+        let Some(window) = self.storage.can_patch(&pending.path, media_type).await else {
+            return Ok(None);
+        };
+        if !self.fill_changed(open, pending).await? {
+            return Ok(None);
+        }
+        let (Expected::Version(etag), path) = (&pending.expected, &pending.path) else {
             return Ok(None);
         };
         let delta = match self.delta(pending, window).await {
@@ -513,15 +557,13 @@ impl Vfs {
     /// Writes down what has changed in a file, for a server that makes at most `window` bytes of it at a time.
     async fn delta(&self, pending: &Pending, window: usize) -> io::Result<LocalFile> {
         let delta = LocalFile::new(&self.spool)?;
-        let (file, changed, length) = (
-            pending.file.clone(),
-            pending.changed.clone(),
-            pending.length,
-        );
+        let (copy, changed) = (pending.copy.clone(), pending.changed.clone());
         let write = move || {
-            let mut new = fs::File::open(file.path())?;
+            let mut new = fs::File::open(copy.file.path())?;
             let mut to = BufWriter::new(delta.as_file());
-            delta::write(&mut new, length, changed.within(length), window, &mut to)?;
+            let changed = changed.within(copy.length);
+            let is_missing = |from, to| copy.missing.between(from, to).next().is_some();
+            delta::write(&mut new, copy.length, changed, is_missing, window, &mut to)?;
             to.flush()?;
             drop(to);
             Ok(delta)
@@ -539,7 +581,7 @@ impl Vfs {
     pub(super) async fn unless_stored(
         &self,
         path: &StoragePath,
-        ours: &Arc<LocalFile>,
+        ours: &LocalCopy,
         conflict: Error,
     ) -> Result<Stored> {
         match self.already_stored(path, ours).await {
@@ -549,13 +591,9 @@ impl Vfs {
         }
     }
 
-    async fn already_stored(
-        &self,
-        path: &StoragePath,
-        ours: &Arc<LocalFile>,
-    ) -> Result<Option<Stored>> {
+    async fn already_stored(&self, path: &StoragePath, ours: &LocalCopy) -> Result<Option<Stored>> {
         let failed = |e: std::io::Error| local(path, &e);
-        let length = ours.as_file().metadata().map_err(failed)?.len();
+        let length = ours.length;
         let found = self.storage.stat(path).await?;
         if found.is_none_or(|found| found.directory || found.size != length) {
             return Ok(None);
@@ -563,7 +601,7 @@ impl Vfs {
         let theirs = LocalFile::new(&self.spool).map_err(failed)?;
         let found = self.storage.download(path, theirs.path()).await?;
         let ours = ours.clone();
-        let same = tokio::task::spawn_blocking(move || are_equal(ours.path(), theirs.path()));
+        let same = tokio::task::spawn_blocking(move || ours.is_in(theirs.path()));
         let same = same
             .await
             .unwrap_or_else(|e| Err(e.into()))
@@ -611,7 +649,7 @@ impl Vfs {
         };
         match self.rescue(open).await {
             Ok((copy, true)) => {
-                let copy = copy.display();
+                let copy = recovery::described(&copy);
                 error!(
                     "Cannot upload {path}: {failure}. The changes are kept, and saved as {copy}"
                 );
@@ -635,7 +673,7 @@ impl Vfs {
             return self.keep(open, conflict).await; // better than losing them
         };
         forget_notes(open);
-        let copy = copy.display();
+        let copy = recovery::described(&copy);
         error!("{conflict}, so your changes are not uploaded, but saved as {copy}");
         let path = open.state().path.clone();
         let mut files = self.files();
@@ -690,18 +728,22 @@ impl Vfs {
         let (copy, is_new) = match last {
             Some((_, copy)) => (copy, false),
             None => {
-                let (file, path, directory) = (
-                    pending.file.clone(),
+                let (content, path, directory) = (
+                    pending.copy.clone(),
                     pending.path.clone(),
                     directory.clone(),
                 );
-                let save = move || recovery::save(file.path(), &path, &directory);
+                let save = move || {
+                    let parts = content.parts();
+                    recovery::save(content.file.path(), parts.as_deref(), &path, &directory)
+                };
                 let saved = tokio::task::spawn_blocking(save).await;
                 let copy = saved.unwrap_or_else(|e| Err(e.into())).map_err(failed)?;
                 let mut state = open.state();
                 state.rescued.push(Rescued {
                     changes: pending.changes,
                     copy: copy.clone(),
+                    missing: pending.copy.missing.clone(),
                     note: None,
                 });
                 state.write_down();
@@ -716,7 +758,7 @@ impl Vfs {
 
     /// Has the next start of this program upload what was just saved, if this one does not get to that.
     async fn upload_next_time(&self, open: &OpenFile, pending: &Pending) {
-        let (copy, older) = {
+        let (copy, missing, older) = {
             let state = open.state();
             let Some((last, older)) = state.rescued.split_last() else {
                 return;
@@ -725,13 +767,13 @@ impl Vfs {
                 return;
             }
             let older: Vec<_> = older.iter().map(|r| r.copy.clone()).collect();
-            (last.copy.clone(), older)
+            (last.copy.clone(), last.missing.clone(), older)
         };
-        let (root, unsent, about) = (
-            self.storage.root().to_string(),
-            pending.unsent(),
-            copy.clone(),
-        );
+        let unsent = Unsent {
+            missing, // as more can have been fetched since
+            ..pending.unsent()
+        };
+        let (root, about) = (self.storage.root().to_string(), copy.clone());
         let write = move || Note::write(&about, &root, &unsent, &older);
         let written = tokio::task::spawn_blocking(write).await;
         let note = match written.unwrap_or_else(|e| Err(e.into())) {
@@ -866,7 +908,7 @@ impl Vfs {
             match (self.upload(&open).await, saved) {
                 (Ok(()), _) => (),
                 (Err(e), Ok((copy, _))) => {
-                    let copy = copy.display();
+                    let copy = recovery::described(&copy);
                     if is_conflict(&e) {
                         forget_notes(&open);
                         error!("Could not upload {path}: {e}. The changes are saved as {copy}");
@@ -911,7 +953,7 @@ fn is_conflict(error: &Error) -> bool {
 }
 
 /// The path of an open file that there is no local copy of.
-fn on_server(open: &OpenFile) -> Result<StoragePath> {
+pub(super) fn on_server(open: &OpenFile) -> Result<StoragePath> {
     let state = open.state();
     if state.is_gone() {
         return Err(not_found(&state.path));

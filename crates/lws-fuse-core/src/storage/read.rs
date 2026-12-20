@@ -21,6 +21,8 @@ pub struct RangeRead {
     /// The server sent the file from its beginning instead of the range. Reading it range by range
     /// transfers it again each time, so it is better [downloaded](Storage::download) once.
     pub range_ignored: bool,
+    /// The `ETag` of the version that this is of. `None` as well if not all of it is of the same.
+    pub etag: Option<String>,
 }
 
 /// A file that was [downloaded](Storage::download).
@@ -53,6 +55,7 @@ struct Part {
     range_ignored: bool,
     /// The size of the whole file, if the answer says so.
     total: Option<u64>,
+    etag: Option<String>,
 }
 
 impl Storage {
@@ -108,6 +111,31 @@ impl Storage {
         })
     }
 
+    /// What a [download](Self::download) of the file at `path` would say about it now, if the server also sends parts
+    /// of it. This asks for one of them, as the `Content-Length` of a `HEAD` can be of something else, such as a
+    /// compressed form.
+    pub(crate) async fn about(&self, path: &StoragePath) -> Result<Option<Download>> {
+        let Some(url) = self.url_of(path).await? else {
+            return Ok(None);
+        };
+        let answer = self
+            .with_retries(|| self.get(&url, None, Some((0, 0))))
+            .await?;
+        let found = answer.metadata;
+        let length = total(found.content_range()).filter(|_| found.status == 206);
+        Ok(length.map(|length| self.downloaded(length, found)))
+    }
+
+    fn downloaded(&self, length: u64, found: ResourceMetadata) -> Download {
+        Download {
+            length,
+            beside: self.beside(&found),
+            modified: found.last_modified_time(),
+            etag: found.etag,
+            media_type: found.content_type,
+        }
+    }
+
     async fn headers_of(&self, path: &StoragePath) -> Result<ResourceMetadata> {
         let Some(url) = self.url_of(path).await? else {
             let message = format!("no such file: {path}");
@@ -153,6 +181,7 @@ impl Storage {
         let mut read = RangeRead {
             data: Vec::new(),
             range_ignored: false,
+            etag: None,
         };
         while read.data.len() < length {
             let from = offset + read.data.len() as u64;
@@ -170,6 +199,11 @@ impl Storage {
             };
             let end = from + part.data.len() as u64;
             let progress = !part.data.is_empty();
+            read.etag = if read.data.is_empty() {
+                part.etag
+            } else {
+                read.etag.filter(|etag| part.etag.as_ref() == Some(etag))
+            };
             read.data.extend(part.data);
             read.range_ignored = part.range_ignored;
             // A server may send less than it was asked for. That must not look like the end.
@@ -206,6 +240,7 @@ impl Storage {
             data,
             range_ignored,
             total,
+            etag: response.metadata.etag,
         })
     }
 
@@ -245,14 +280,7 @@ impl Storage {
             length += chunk.len() as u64;
         }
         file.flush().await.map_err(failed)?; // or the last write's failure would be lost
-        let found = response.metadata;
-        Ok(Download {
-            length,
-            beside: self.beside(&found),
-            modified: found.last_modified_time(),
-            etag: found.etag,
-            media_type: found.content_type,
-        })
+        Ok(self.downloaded(length, response.metadata))
     }
 }
 

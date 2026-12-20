@@ -1,11 +1,12 @@
-//! Creating files and directories with access rules of their own, which the standard library cannot do.
+//! What the standard library cannot do: creating files and directories with access rules of their own, and files with
+//! gaps.
 
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -21,6 +22,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Full access for the user running this, the system and administrators, and nothing for anybody else,
@@ -117,6 +120,29 @@ pub fn create_dir(directory: &Path) -> io::Result<()> {
 }
 
 /// A path as Windows takes it. One that is absolute may be longer than 260 characters.
+/// Has a file take no space for what is never written to it.
+pub fn make_sparse(file: &File) -> io::Result<()> {
+    let mut returned = 0;
+    // SAFETY: the handle is open, the call needs no buffers, and the last pointer but one is valid.
+    let made = unsafe {
+        let (file, none) = (file.as_raw_handle(), null_mut());
+        DeviceIoControl(
+            file,
+            FSCTL_SET_SPARSE,
+            null(),
+            0,
+            none,
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if made == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn with_nul(path: &Path) -> io::Result<Vec<u16>> {
     let path = std::path::absolute(path)?;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -173,6 +199,27 @@ impl Drop for Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_with_gaps_takes_no_space_for_them() {
+        use std::io::{Seek, SeekFrom, Write};
+        use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large");
+        let mut file = create_new(&path).unwrap();
+        crate::set_len_sparse(&file, 1 << 33).unwrap();
+        file.seek(SeekFrom::Start(1 << 32)).unwrap();
+        file.write_all(b"here").unwrap();
+        file.sync_all().unwrap();
+        let mut high = 0;
+        let name = with_nul(&path).unwrap();
+        // SAFETY: the name ends with a zero, and the pointer is valid.
+        let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+        assert_eq!(high, 0);
+        assert!(low < 1 << 20, "{low}");
+        assert_eq!(file.metadata().unwrap().len(), 1 << 33);
+    }
 
     #[test]
     fn the_current_user_is_who_windows_says() {

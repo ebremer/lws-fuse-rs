@@ -178,6 +178,7 @@ async fn an_open_file_that_keeps_its_name_can_be_saved_afterwards() {
 async fn an_open_file_can_get_access_rules_meanwhile() {
     let server = server_with(AccessRules::LinkedIfAny).await;
     let vfs = Mounted::of(&server);
+    vfs.size("/a.txt").await; // as systems do before they open a file
     let file = vfs.open(path("/a.txt"));
     vfs.write(&file, "+").await;
     vfs.sync(&file).await.unwrap();

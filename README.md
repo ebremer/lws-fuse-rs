@@ -42,8 +42,8 @@ The first opens your browser to log in. The second uses a key of your own, which
 ## What to know
 
 - **Files are uploaded when they are closed.** If the server takes VCDIFF patches, as Halcyon does, only what has
-  changed in a large file is sent. Otherwise one byte that has changed sends all of it. Either way the whole file is
-  downloaded before the first change.
+  changed in a large file is sent, and only what is read of it is downloaded. Otherwise one byte that has changed
+  downloads all of it, and sends all of it.
 - **Nothing is lost quietly.** If a file cannot be uploaded, or somebody else has changed it meanwhile, your version
   is saved in `.lws/recovery` in your home directory, and the log says so. What could not be uploaded before the end,
   even if lws-fuse was killed, is uploaded the next time.

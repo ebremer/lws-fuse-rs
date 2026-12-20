@@ -105,6 +105,10 @@ pub struct Settings {
     pub exposed_metadata: bool,
     /// Answer a `Range` request with the whole body and `200`.
     pub ignore_range: bool,
+    /// The answer with a range does not say which version that is of.
+    pub anonymous_ranges: bool,
+    /// The `ETag`s of files are weak.
+    pub weak_etags: bool,
     /// Send at most this many bytes of a range.
     pub max_range: Option<usize>,
     /// Begin every range this many bytes late, and say so in `Content-Range`.
@@ -120,6 +124,8 @@ pub struct Settings {
     pub protected: Option<Protection>,
     /// Wait this long before each answer.
     pub delay: Duration,
+    /// Requests with this method are never answered, or carried out.
+    pub unanswered: Option<&'static str>,
     /// Send bodies in pieces of 4 bytes, this long apart.
     pub trickle: Option<Duration>,
     /// The description's `StorageRoot` endpoint; the root container when `None`.
@@ -220,6 +226,8 @@ impl Default for Settings {
             linkset_status: None,
             exposed_metadata: false,
             ignore_range: false,
+            anonymous_ranges: false,
+            weak_etags: false,
             max_range: None,
             range_shift: 0,
             claimed_length: None,
@@ -227,6 +235,7 @@ impl Default for Settings {
             required_token: None,
             protected: None,
             delay: Duration::ZERO,
+            unanswered: None,
             trickle: None,
             description_root: None,
             root_conforms_to: json!(["https://www.w3.org/TR/lws10-core/"]),
@@ -358,6 +367,8 @@ struct State {
     last_patch: Option<Value>,
     /// The patches of data resources that were applied.
     patches: Vec<Bytes>,
+    /// How many bytes of content the answers had.
+    sent: u64,
     /// The paths of what may not be deleted, nor anything in it.
     undeletable: Vec<String>,
     /// How many requests are being answered, and the most that there were at a time.
@@ -614,6 +625,11 @@ impl MockServer {
     /// The body of the last `PATCH`, if it was JSON.
     pub fn last_patch(&self) -> Option<Value> {
         self.state().last_patch.clone()
+    }
+
+    /// How many bytes the bodies of all answers have had together.
+    pub fn sent(&self) -> u64 {
+        self.state().sent
     }
 
     /// The patches of data resources that were applied, in the order in which they were.

@@ -54,6 +54,15 @@ pub fn create_new(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Gives a new, empty file this `length`. What is never written to it reads as zeros. It takes no space, and no time,
+/// unless the file system cannot do that.
+pub fn set_len_sparse(file: &File, length: u64) -> io::Result<()> {
+    // Or Windows would write zeros to everything before the first place that is written to.
+    #[cfg(windows)]
+    let _ = windows::make_sparse(file);
+    file.set_len(length)
+}
+
 /// Creates the file at `path` with this content, and the directories above it that are missing.
 ///
 /// # Errors

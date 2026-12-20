@@ -32,9 +32,8 @@ to it.
 
 ## Large files
 
-Before the first change to a file all of it is downloaded, unless the program clears it first. Then the changes are made
-in that copy, which is in the directory for temporary files. What is sent to the server when the file is closed depends
-on the server, and on the program:
+Changes are made in a local copy, in the directory for temporary files. What is sent to the server when the file is closed
+depends on the server, and on the program:
 
 - **Only what has changed,** if the server takes patches in the format VCDIFF (RFC 3284). No specification says that an
   LWS server has to, so lws-fuse looks for it: in the storage description, as Halcyon has it, and in what the server
@@ -43,9 +42,17 @@ on the server, and on the program:
   if the program writes the file anew, as most editors and office programs do. Databases, disk images, logs, and
   programs that change the tags of pictures or music write only to the places that they change.
 
-A patch names the version that it is for, and has checksums of what is to come of it. If the server has something else, it
-refuses the patch, and nothing is changed there. If it refuses it for another reason, the whole file is sent. With
-`RUST_LOG=debug` lws-fuse says which it was.
+A patch names the version that it is for. If the server has something else, it refuses the patch, and nothing is changed
+there. If it refuses it for another reason, the whole file is sent. With `RUST_LOG=debug` lws-fuse says which it was.
+
+What is downloaded depends on that, too. If the server takes patches, a file of 8 MiB or more is not downloaded before the
+first change. Only what a program reads of it is, and what is sent has no need of the rest. A smaller file is downloaded
+as a whole, and so is any if the server does not take patches, unless the program clears it first.
+
+That has a price. If somebody else changes such a large file at the same time, nobody can fetch the rest of your version
+any more. Programs then get an error for what they have not read yet. The copy in `.lws/recovery` has your changes and
+what was read, each in its place, and zeros for the rest. Its name ends with `.partial`, so that you do not mistake it for
+the file.
 
 ## When something cannot be saved
 

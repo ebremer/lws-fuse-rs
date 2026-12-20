@@ -6,9 +6,9 @@
 //!
 //! A delta does not say what it was made from, and makes nonsense of anything else. So each window, which is
 //! a part of the new content, has a checksum. That is not in the RFC, but in what `xdelta3` writes, and those
-//! who read that check it.
+//! who read that check it. Only a window of which something is missing here cannot have one.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// `VCD` with the highest bits set, version 0, and no secondary compressor or code table (section 4.1).
 const HEADER: [u8; 5] = [0xD6, 0xC3, 0xC4, 0, 0];
@@ -24,10 +24,14 @@ const COPY: u8 = 19;
 /// Writes to `delta` how to make the `length` bytes of `new` from the old content. They only differ from those
 /// in the same place there in the parts that have `changed`: from, and up to. These are in order and apart
 /// from each other, and end with the file. A `window` is how much of the file is made at a time.
+///
+/// Whether something `is_missing` in `new` from one place up to another is to be said. Of what has changed, nothing
+/// can be.
 pub(crate) fn write(
-    new: &mut impl Read,
+    new: &mut (impl Read + Seek),
     length: u64,
     changed: impl IntoIterator<Item = (u64, u64)>,
+    is_missing: impl Fn(u64, u64) -> bool,
     window: usize,
     delta: &mut impl Write,
 ) -> io::Result<()> {
@@ -38,7 +42,6 @@ pub(crate) fn write(
     while start < length {
         let end = length.min(start + window as u64);
         content.resize((end - start) as usize, 0);
-        new.read_exact(&mut content)?;
         let mut parts = Vec::new();
         while let Some(&(from, to)) = changed.peek().filter(|(from, _)| *from < end) {
             parts.push((from.max(start), to.min(end)));
@@ -47,17 +50,25 @@ pub(crate) fn write(
             }
             changed.next();
         }
-        write_window(start, &content, &parts, delta)?;
+        let is_whole = !is_missing(start, end);
+        let whole = [(start, end)];
+        for &(from, to) in if is_whole { &whole[..] } else { &parts } {
+            new.seek(SeekFrom::Start(from))?;
+            new.read_exact(&mut content[(from - start) as usize..(to - start) as usize])?;
+        }
+        write_window(start, &content, &parts, is_whole, delta)?;
         start = end;
     }
     Ok(())
 }
 
-/// Writes how to make the `content`, which begins at `start` and has changed in these `parts`.
+/// Writes how to make the `content`, which begins at `start` and has changed in these `parts`. If that is not the
+/// `whole` content, only they are.
 fn write_window(
     start: u64,
     content: &[u8],
     parts: &[(u64, u64)],
+    whole: bool,
     delta: &mut impl Write,
 ) -> io::Result<()> {
     let end = start + content.len() as u64;
@@ -81,14 +92,15 @@ fn write_window(
         at = to;
     }
 
+    let checked = if whole { CHECKSUM } else { 0 };
     let mut head = Vec::new();
     match copied {
         Some((begin, end)) => {
-            head.push(SOURCE | CHECKSUM);
+            head.push(SOURCE | checked);
             put(end - begin, &mut head);
             put(begin, &mut head);
         }
-        None => head.push(CHECKSUM),
+        None => head.push(checked),
     }
     let mut lengths = Vec::new();
     put(content.len() as u64, &mut lengths);
@@ -96,7 +108,9 @@ fn write_window(
     for section in [&data, &instructions, &addresses] {
         put(section.len() as u64, &mut lengths);
     }
-    lengths.extend(adler32(content).to_be_bytes());
+    if whole {
+        lengths.extend(adler32(content).to_be_bytes());
+    }
     let sections = data.len() + instructions.len() + addresses.len();
     put((lengths.len() + sections) as u64, &mut head);
     for part in [&head, &lengths, &data, &instructions, &addresses] {
@@ -133,18 +147,21 @@ fn adler32(content: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn delta(new: &[u8], changed: &[(u64, u64)], window: usize) -> Vec<u8> {
-        let mut delta = Vec::new();
-        let length = new.len() as u64;
-        write(
-            &mut &*new,
-            length,
-            changed.iter().copied(),
-            window,
-            &mut delta,
-        )
-        .unwrap();
+        partial(new, changed, |_, _| false, window)
+    }
+
+    fn partial(
+        new: &[u8],
+        changed: &[(u64, u64)],
+        is_missing: impl Fn(u64, u64) -> bool,
+        window: usize,
+    ) -> Vec<u8> {
+        let (mut new, length) = (Cursor::new(new), new.len() as u64);
+        let (changed, mut delta) = (changed.iter().copied(), Vec::new());
+        write(&mut new, length, changed, is_missing, window, &mut delta).unwrap();
         delta
     }
 
@@ -206,7 +223,7 @@ mod tests {
         let whole = delta(b"abcdefghijkl", &[(3, 5), (6, 8)], 4);
         let window = |content: &[u8], start: u64, parts: &[(u64, u64)]| {
             let mut window = Vec::new();
-            write_window(start, content, parts, &mut window).unwrap();
+            write_window(start, content, parts, true, &mut window).unwrap();
             window
         };
         let windows = [
@@ -215,5 +232,25 @@ mod tests {
             window(b"ijkl", 8, &[]),
         ];
         assert_eq!(whole[5..], windows.concat());
+    }
+
+    /// Nobody can know the checksum, or mistake what is there instead of it for content.
+    #[test]
+    fn a_window_of_which_something_is_missing_has_no_checksum() {
+        let missing = |from: u64, to: u64| from < 7 && 6 < to;
+        let written = partial(b"0123A5?789ab", &[(4, 5)], missing, 8);
+        let first = [
+            &[1, 8, 0][..],       // copies from the 8 bytes at 0, and has no checksum
+            &[14, 8, 0, 1, 6, 2], // so long is what follows, the window, and its parts
+            b"A",
+            &[19, 4, 1, 1, 19, 3], // copy 4, add 1, copy 3
+            &[0, 5],               // from 0, and from 5
+        ]
+        .concat();
+        assert_eq!(written[5..][..first.len()], first);
+        let second = delta(b"0123A5?789ab", &[(4, 5)], 8);
+        let second = &second[second.len() - 16..];
+        assert_eq!(second[0], 5, "has a checksum");
+        assert_eq!(written[5 + first.len()..], *second);
     }
 }

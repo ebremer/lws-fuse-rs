@@ -218,6 +218,7 @@ async fn an_open_file_is_renamed_for_those_who_have_it_open() {
     let server = MockServer::start().await;
     server.put_file("/alice/a.txt", "old");
     let vfs = Mounted::of(&server);
+    vfs.size("/a.txt").await; // as systems do before they open a file
     let file = vfs.open(path("/a.txt"));
     let reader = vfs.open(path("/a.txt"));
     vfs.write(&file, " draft").await;

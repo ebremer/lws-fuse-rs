@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use tempfile::{NamedTempFile, TempPath};
 use tracing::{debug, warn};
 
+use super::changes::Parts;
 use crate::StoragePath;
 use crate::storage::Expected;
 
@@ -42,6 +43,8 @@ pub(super) struct Unsent {
     pub expected: Expected,
     /// When the version that the changes replace was last modified, if the server had said that.
     pub replaces: Option<SystemTime>,
+    /// What is not in the copy, as it has not been downloaded.
+    pub missing: Parts,
 }
 
 impl Unsent {
@@ -57,6 +60,10 @@ impl Unsent {
         written.insert("media_type".into(), json!(self.media_type));
         written.insert("expected".into(), expected);
         written.insert("replaces".into(), json!(self.replaces.map(format_rfc3339)));
+        if !self.missing.is_empty() {
+            let missing: Vec<_> = self.missing.within(u64::MAX).collect();
+            written.insert("missing".into(), json!(missing));
+        }
         written
     }
 
@@ -71,11 +78,20 @@ impl Unsent {
                 None => Expected::Dated(date(&version["modified"])?),
             },
         };
+        let missing = match &written["missing"] {
+            Value::Null => Parts::default(),
+            missing => {
+                let parts = missing.as_array()?.iter();
+                let parts = parts.map(|part| Some((part[0].as_u64()?, part[1].as_u64()?)));
+                parts.collect::<Option<_>>()?
+            }
+        };
         Some(Self {
             path: StoragePath::parse(written["path"].as_str()?).ok()?,
             media_type: text(&written["media_type"]),
             expected,
             replaces: date(&written["replaces"]),
+            missing,
         })
     }
 }
@@ -293,6 +309,13 @@ impl LocalFile {
         })
     }
 
+    /// A new one for a file of this `length`, of which nothing is there yet.
+    pub fn with_gaps(spool: &Arc<Spool>, length: u64) -> io::Result<Self> {
+        let file = Self::new(spool)?;
+        private_files::set_len_sparse(file.as_file(), length)?;
+        Ok(file)
+    }
+
     /// The file at `path`, which stays as it is.
     pub fn at(path: &Path) -> io::Result<Self> {
         let mut file = NamedTempFile::from_parts(File::open(path)?, TempPath::try_from_path(path)?);
@@ -435,6 +458,7 @@ mod tests {
             media_type: Some("text/plain; charset=utf-8".into()),
             expected,
             replaces: Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_735_689_600_250)),
+            missing: Parts::from_iter([(5, 10), (10, 1 << 40)]),
         }
     }
 

@@ -58,6 +58,7 @@ impl Mounted {
             recovery: local.path().join("recovery"),
             started: Some(UNIX_EPOCH),
             empty_delay: MOMENT,
+            partial_from: 8 << 20,
             retry_delay: LONG,
             lose_rules: false,
             save_time: LONG,
@@ -144,6 +145,35 @@ impl Mounted {
         let spool = spool.map(|d| std::fs::read_dir(d.unwrap().path()).unwrap().count());
         spool.sum()
     }
+}
+
+/// Numbers that look random, but are the same each time (xorshift64).
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+
+    pub fn bytes(&mut self, length: u64) -> Vec<u8> {
+        (0..length).map(|_| self.below(256) as u8).collect()
+    }
+}
+
+/// Writes to a list of bytes as to a file.
+pub fn put(content: &mut Vec<u8>, at: u64, data: &[u8]) {
+    let (from, to) = (at as usize, at as usize + data.len());
+    content.resize(content.len().max(to), 0);
+    content[from..to].copy_from_slice(data);
+}
+
+/// Writes to a file, as a program does that only writes to the places that it changes.
+pub async fn write(vfs: &Vfs, file: &File, at: u64, data: &[u8]) {
+    let written = vfs.write(file, Position::At(at), data).await;
+    assert_eq!(written.unwrap(), data.len());
 }
 
 /// Has another token, `second`, when the server refuses the first one.

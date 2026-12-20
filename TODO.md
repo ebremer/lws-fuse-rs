@@ -499,9 +499,20 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
     (`FlushAndPurgeOnCleanup`), and that is on now.*
   - *What a program changes in memory after a conflict is refused, until somebody opens the file again. Before, it was lost
     without a word.*
-- [ ] **The first change downloads the whole file,** although a patch would not need the rest of it. Then only what is read
-  would have to be there, and the local copy would have holes. But what is saved in the recovery directory has to be
-  complete, and so has what is renamed.
+  - *The tests guard this: of 38 deliberate breakages, 24 were caught at first, and 11 after more tests were added. Two showed
+    rules that were not needed, and one needs two threads at the right moment. A test on a real drive fails without the one
+    state for a file, and without the setting.*
+- [x] **The first change downloaded the whole file,** although a patch does not need the rest of it. *From 8 MiB on, the local
+  copy begins with nothing but gaps now, if the server takes patches and gives a strong `ETag` (`vfs/partial.rs`). What a
+  program reads is fetched, and has to be of the version that the copy is based on.*
+  - *What is missing must never be taken for zeros. If the server does not take a patch after all, the copy is completed
+    first. A file that is renamed is downloaded, as before. The journal and the notes of copies in the recovery directory
+    say what is missing in them, so the next run can go on with them.*
+  - *A window of a delta has no checksum if something of it is missing here. The `ETag` still tells the version.*
+  - *After a conflict, the copy in the recovery directory cannot be completed, as the server does not have that version any
+    more. It is called `.partial` then. That is the price, and why smaller files are still downloaded.*
+  - *The tests guard this: of 69 deliberate breakages, 50 were caught at first, and 16 after more tests were added. One showed
+    a rule that was not needed, and two make no difference but for time.*
 - [ ] **Weak `ETag`s** (C-26): fall back to `If-Unmodified-Since`, and use `If-Range` for reads.
 - [ ] **Two members with the same name** (C-25) show as one.
 - [x] **Copies lose the linkset's links** (C-24), and so do renamed files. *What is renamed keeps the links now that

@@ -1,11 +1,12 @@
 //! The state of an open file, shared by all handles on it.
 //!
 //! Not every server can change a part of a resource. So the first change has the whole file copied to a local
-//! file, where this and every further change is made, until the copy is uploaded, or what has changed in it.
+//! file, where this and every further change is made, until the copy is uploaded, or what has changed in it. Of a large
+//! file it [has gaps](super::partial) if the server takes just the changes.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -14,9 +15,14 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::changes::{Changes, Parts};
 use super::journal::{Entry, LocalFile, Spool, Unsent};
+use super::partial::LocalCopy;
+use super::read_ahead::Window;
 use super::recovery::Note;
 use crate::StoragePath;
 use crate::storage::{Attributes, Download, Expected};
+
+/// With more gaps than this in a local copy, it is better completed. All of them are written down each time.
+const MOST_GAPS: usize = 4096;
 
 /// Where a write goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +42,8 @@ pub(super) struct OpenFile {
     pub handles: AtomicUsize,
     /// Not held while waiting for the server.
     state: Mutex<State>,
-    /// Held during a download, so that there is only one.
-    pub loading: AsyncMutex<()>,
+    /// Held during a download, so that there is only one. How much to fetch of a file if the local copy has gaps.
+    pub loading: AsyncMutex<Window>,
     /// Held during an upload, so that there is only one, and while the file is deleted.
     pub uploading: AsyncMutex<()>,
     /// Held while changes are saved in the recovery directory, so that it is only once.
@@ -47,10 +53,12 @@ pub(super) struct OpenFile {
 pub(super) struct State {
     pub path: StoragePath,
     /// The file's content, once there is a local copy of it.
-    copy: Option<Copy>,
+    copy: Option<LocalCopy>,
     /// When it was last modified: here, or else on the server.
     pub modified: Option<SystemTime>,
     pub media_type: Option<String>,
+    /// How large it was on the server when it was opened, if that was known.
+    pub size: Option<u64>,
     /// What the copy is based on.
     pub expected: Expected,
     /// What can differ in the copy from that.
@@ -78,6 +86,8 @@ pub(super) struct State {
     pub rescued: Vec<Rescued>,
     /// How often it began again with what the server has.
     pub renewed: u64,
+    /// With more gaps than this, the local copy is completed.
+    most_gaps: usize,
 }
 
 /// Changes that were saved in the recovery directory.
@@ -85,23 +95,16 @@ pub(super) struct Rescued {
     /// How many there were by then.
     pub changes: u64,
     pub copy: PathBuf,
+    /// What is missing in that copy.
+    pub missing: Parts,
     /// Has the next start of this program upload them, if this one does not get to that.
     pub note: Option<Note>,
-}
-
-/// A local copy.
-struct Copy {
-    /// Shared with the upload under way, if there is one. It is not changed then: see
-    /// [`writable`](Self::writable).
-    file: Arc<LocalFile>,
-    length: u64,
 }
 
 /// Changes to upload, and the file as it was then.
 pub(super) struct Pending {
     pub path: StoragePath,
-    pub file: Arc<LocalFile>,
-    pub length: u64,
+    pub copy: LocalCopy,
     pub media_type: Option<String>,
     pub expected: Expected,
     /// What can differ from that.
@@ -121,28 +124,8 @@ impl Pending {
             media_type: self.media_type.clone(),
             expected: self.expected.clone(),
             replaces: self.replaces,
+            missing: self.copy.missing.clone(),
         }
-    }
-}
-
-impl Copy {
-    fn empty(file: LocalFile) -> Self {
-        Self {
-            file: Arc::new(file),
-            length: 0,
-        }
-    }
-
-    /// The file to make a change in. While an upload reads the present one, that is a copy of it.
-    fn writable(&mut self, spool: &Arc<Spool>) -> io::Result<&File> {
-        if Arc::get_mut(&mut self.file).is_none_or(|file| !file.is_changeable()) {
-            let copy = LocalFile::new(spool)?;
-            let mut original = self.file.as_file();
-            original.seek(SeekFrom::Start(0))?;
-            io::copy(&mut original, &mut copy.as_file())?;
-            self.file = Arc::new(copy);
-        }
-        Ok(self.file.as_file())
     }
 }
 
@@ -166,10 +149,8 @@ impl OpenFile {
         let (found, changes) = (file.as_file().metadata()?, last.changes);
         let restored = Self::existing(unsent.path, None);
         let mut state = restored.state();
-        state.copy = Some(Copy {
-            file: Arc::new(file),
-            length: found.len(),
-        });
+        state.changed = Changes::everything_but(&unsent.missing);
+        state.copy = Some(LocalCopy::with_gaps(file, found.len(), unsent.missing));
         state.modified = found.modified().ok();
         state.media_type = unsent.media_type;
         state.expected = unsent.expected;
@@ -188,6 +169,7 @@ impl OpenFile {
 impl State {
     /// Of a file on the server, of which `known` is known.
     fn of(path: StoragePath, known: Option<Attributes>) -> Self {
+        let size = known.as_ref().map(|k| k.size);
         let (modified, media_type) = known
             .map(|k| (k.modified, k.media_type))
             .unwrap_or_default();
@@ -196,6 +178,7 @@ impl State {
             copy: None,
             modified,
             media_type,
+            size,
             expected: Expected::Anything,
             changed: Changes::everything(),
             replaces: modified,
@@ -209,6 +192,7 @@ impl State {
             put_off: 0,
             rescued: Vec::new(),
             renewed: 0,
+            most_gaps: MOST_GAPS,
         }
     }
 
@@ -227,7 +211,7 @@ impl State {
 
     /// Makes this a new file, whose content is the empty `file`, and which is still to be uploaded.
     pub fn create(&mut self, file: LocalFile) {
-        self.copy = Some(Copy::empty(file));
+        self.copy = Some(LocalCopy::whole(file, 0));
         self.expected = Expected::Nothing;
         self.touch(true);
     }
@@ -294,14 +278,17 @@ impl State {
             }
             return;
         };
-        let unsent = pending.unsent();
+        let mut unsent = pending.unsent();
+        if !self.complete && !unsent.missing.is_empty() {
+            unsent.missing = Parts::everything(); // more is written all the time, so only the file itself tells
+        }
         // With a note there is another copy, which can have fewer changes, but belongs to the same file.
         for rescued in &mut self.rescued {
             if let Some(note) = &mut rescued.note {
                 note.update(&unsent);
             }
         }
-        pending.file.note(Some(Entry {
+        pending.copy.file.note(Some(Entry {
             unsent,
             complete: self.complete,
             saved: self.rescued.iter().map(|r| r.copy.clone()).collect(),
@@ -326,11 +313,9 @@ impl State {
 
     /// The local copy as it is now, if there is one.
     pub fn snapshot(&self) -> Option<Pending> {
-        let copy = self.copy.as_ref()?;
         Some(Pending {
             path: self.path.clone(),
-            file: copy.file.clone(),
-            length: copy.length,
+            copy: self.copy.clone()?,
             media_type: self.media_type.clone(),
             expected: self.expected.clone(),
             changed: self.changed.all().clone(),
@@ -389,13 +374,10 @@ impl State {
         }
     }
 
-    /// Goes on with a `file` that holds what the server has, unless there is a copy by now.
-    pub fn load(&mut self, file: LocalFile, found: Download) {
+    /// Goes on with a `copy` of what the server has, which was `found`, unless there is one by now.
+    pub fn load(&mut self, copy: LocalCopy, found: Download) {
         if self.copy.is_none() {
-            self.copy = Some(Copy {
-                file: Arc::new(file),
-                length: found.length,
-            });
+            self.copy = Some(copy);
             self.expected = Expected::version(found.etag.as_deref());
             self.changed = Changes::nothing();
             self.media_type = found.media_type.or(self.media_type.take());
@@ -404,8 +386,51 @@ impl State {
         }
     }
 
+    /// The first part that is missing in the local copy, if there is one, of the `length` bytes from `offset`.
+    pub fn missing(&self, offset: u64, length: usize) -> Option<(u64, u64)> {
+        let end = offset.saturating_add(length as u64);
+        self.copy.as_ref()?.missing.between(offset, end).next()
+    }
+
+    /// Whether there are too many gaps in the local copy. That is said again only once there are many more.
+    pub fn has_many_gaps(&mut self) -> bool {
+        let gaps = self.copy.as_ref().map_or(0, |copy| copy.missing.number());
+        let many = gaps > self.most_gaps;
+        if many {
+            self.most_gaps *= 4;
+        }
+        many
+    }
+
+    /// Fills gaps of the local copy with `data` from the server, which begins at `at`.
+    pub fn fill(&mut self, at: u64, data: &[u8], spool: &Arc<Spool>) -> io::Result<()> {
+        match &mut self.copy {
+            Some(copy) => copy.fill(at, data, spool),
+            None => Ok(()),
+        }
+    }
+
+    /// Completes the local copy with `base`, which has all that the server has.
+    pub fn complete(&mut self, base: LocalFile) -> io::Result<()> {
+        let Some(copy) = self.copy.clone() else {
+            return Ok(());
+        };
+        self.copy = Some(copy.complete(base)?);
+        self.write_down(); // before the one with the gaps is deleted
+        Ok(())
+    }
+
+    /// Goes on with the `completed` copy instead of the one with gaps, unless that has been changed since.
+    pub fn adopt(&mut self, before: &LocalCopy, completed: &LocalCopy) {
+        let copy = self.copy.as_mut();
+        if let Some(copy) = copy.filter(|copy| Arc::ptr_eq(&copy.file, &before.file)) {
+            *copy = completed.clone();
+            self.write_down();
+        }
+    }
+
     /// Reads up to `length` bytes from `offset` of the local copy, if there is one: all of them,
-    /// unless the file ends before.
+    /// unless the file ends before. Nothing of that may be [missing](Self::missing).
     pub fn read(&self, offset: u64, length: usize) -> Option<io::Result<Vec<u8>>> {
         let mut file = self.copy.as_ref()?.file.as_file();
         Some((|| {
@@ -454,7 +479,7 @@ impl State {
             Some(copy) if copy.length == size => return Ok(()),
             Some(copy) => copy.length,
             None if size == 0 => {
-                self.copy = Some(Copy::empty(LocalFile::new(spool)?));
+                self.copy = Some(LocalCopy::whole(LocalFile::new(spool)?, 0));
                 self.touch(true);
                 return Ok(());
             }
@@ -474,9 +499,13 @@ impl State {
         let before = Arc::as_ptr(&copy.file);
         let file = copy.writable(spool)?;
         let made = make(file);
-        // Of a change that failed, a part can have been made.
+        // Of a change that failed, a part can have been made. What was missing still is, as nobody knows how much.
         let length = file.metadata().map(|m| m.len());
         copy.length = length.unwrap_or(copy.length);
+        if made.is_ok() {
+            copy.missing.remove(changed.0, changed.1);
+        }
+        copy.missing.remove(copy.length, u64::MAX);
         let elsewhere = Arc::as_ptr(&copy.file) != before;
         if elsewhere {
             self.changed.begin(self.changes); // as somebody is uploading those before
@@ -484,25 +513,6 @@ impl State {
         self.changed.add(changed.0, changed.1);
         self.touch(elsewhere);
         made
-    }
-}
-
-/// Whether two local files hold the same.
-pub(super) fn are_equal(a: &Path, b: &Path) -> io::Result<bool> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
-    if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut piece, mut other) = (vec![0; 1 << 16], vec![0; 1 << 16]);
-    loop {
-        let read = a.read(&mut piece)?;
-        if read == 0 {
-            return Ok(true);
-        }
-        b.read_exact(&mut other[..read])?;
-        if piece[..read] != other[..read] {
-            return Ok(false);
-        }
     }
 }
 
@@ -591,6 +601,23 @@ mod tests {
         assert!(state.is_changed());
     }
 
+    /// There may be no space left, say, after only a part of it was written, or nothing.
+    #[test]
+    fn what_could_not_be_changed_is_still_missing() {
+        let (file, spool, _directory) = new_file();
+        let mut state = file.state();
+        let copy = LocalFile::with_gaps(&spool, 100).unwrap();
+        let missing = Parts::from_iter([(0, 100)]);
+        state.copy = Some(LocalCopy::with_gaps(copy, 100, missing));
+        state.write(Position::At(10), b"here", &spool).unwrap();
+        let full = |_: &File| Err(io::ErrorKind::StorageFull.into());
+        state.change(&spool, (50, 60), full).unwrap_err();
+        let missing = |state: &State, at| state.missing(at, 1).is_some();
+        assert!(!missing(&state, 10) && missing(&state, 50));
+        state.fill(45, &[7; 20], &spool).unwrap();
+        assert_eq!(state.read(45, 20).unwrap().unwrap(), [7; 20]);
+    }
+
     /// What an upload is reading must not change, and neither must those changes be taken for uploaded
     /// that come meanwhile.
     #[test]
@@ -602,14 +629,14 @@ mod tests {
         state
             .write(Position::At(5), b" and second", &spool)
             .unwrap();
-        assert_eq!(std::fs::read(pending.file.path()).unwrap(), b"first");
+        assert_eq!(std::fs::read(pending.copy.file.path()).unwrap(), b"first");
         assert_eq!(read(&state), b"first and second");
 
         state.is_uploaded(pending.changes, Some("\"1\""));
         assert!(state.is_changed());
         let pending = state.pending().unwrap();
         assert_eq!(pending.expected, Expected::Version("\"1\"".into()));
-        let content = std::fs::read(pending.file.path()).unwrap();
+        let content = std::fs::read(pending.copy.file.path()).unwrap();
         assert_eq!(content, b"first and second");
     }
 
@@ -621,6 +648,7 @@ mod tests {
         let rescued = |changes| Rescued {
             changes,
             copy: PathBuf::from("saved"),
+            missing: Parts::default(),
             note: None,
         };
         state.write(Position::End, b"old", &spool).unwrap();
@@ -690,6 +718,29 @@ mod tests {
         assert!(spool.entries().is_empty(), "nobody wants it any more");
     }
 
+    /// The next run must not take what is missing for zeros, or what was written for missing.
+    #[test]
+    fn it_is_only_written_down_what_is_missing_once_nobody_writes_any_more() {
+        let (file, spool, _directory) = new_file();
+        let mut state = file.state();
+        let changes = state.changes;
+        state.is_uploaded(changes, Some("\"1\""));
+        let copy = LocalFile::with_gaps(&spool, 100).unwrap();
+        let missing = Parts::from_iter([(0, 100)]);
+        state.copy = Some(LocalCopy::with_gaps(copy, 100, missing));
+        let missing = |state: &State| written(&spool, state).map(|(unsent, _)| unsent.missing);
+        for at in [10, 20] {
+            state
+                .write(Position::At(at), b"0123456789", &spool)
+                .unwrap();
+            assert_eq!(missing(&state), Some(Parts::everything()));
+        }
+        let changes = state.changes;
+        state.is_complete(changes);
+        let left = Parts::from_iter([(0, 10), (30, 100)]);
+        assert_eq!(missing(&state), Some(left));
+    }
+
     /// Only the date tells which version it was if the `ETag` is of no use.
     #[test]
     fn the_date_of_what_is_replaced_is_written_down() {
@@ -713,7 +764,8 @@ mod tests {
             beside: Beside::default(),
         };
         let file = LocalFile::new(&spool).unwrap();
-        loaded.state().load(file, found);
+        let copy = LocalCopy::whole(file, 0);
+        loaded.state().load(copy, found);
         loaded.state().write(Position::End, b"x", &spool).unwrap();
         let replaced = |file: &OpenFile| {
             let (unsent, _) = written(&spool, &file.state()).unwrap();
@@ -747,23 +799,5 @@ mod tests {
         drop(state);
         drop(file);
         assert_eq!(files(), 0);
-    }
-
-    #[test]
-    fn files_are_compared_by_their_content() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = |name: &str, content: &[u8]| {
-            let file = directory.path().join(name);
-            std::fs::write(&file, content).unwrap();
-            file
-        };
-        let long = vec![7; 200_000];
-        let mut other = long.clone();
-        other[199_999] = 8;
-        let (a, b) = (file("a", &long), file("b", &long));
-        assert!(are_equal(&a, &b).unwrap());
-        assert!(!are_equal(&a, &file("c", &other)).unwrap());
-        assert!(!are_equal(&a, &file("d", &long[1..])).unwrap());
-        assert!(are_equal(&file("e", b""), &file("f", b"")).unwrap());
     }
 }

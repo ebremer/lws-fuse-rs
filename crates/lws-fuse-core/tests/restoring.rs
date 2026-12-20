@@ -47,6 +47,7 @@ fn options(local: &TempDir) -> Options {
         recovery: local.path().join("recovery"),
         started: Some(UNIX_EPOCH),
         empty_delay: MOMENT,
+        partial_from: 8 << 20,
         retry_delay: LONG,
         lose_rules: false,
         save_time: LONG,

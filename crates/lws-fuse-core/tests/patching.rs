@@ -11,29 +11,13 @@ use lws_client::auth::Authenticator;
 use lws_fuse_core::ErrorKind;
 use lws_fuse_core::auth::FixedToken;
 use lws_fuse_core::storage::{self, Storage};
-use lws_fuse_core::vfs::{File, Options, Position, Vfs};
+use lws_fuse_core::vfs::{Options, Vfs};
 use lws_mock::{Failure, MockServer, ROOT};
 
 const FILE: &str = "/alice/big.bin";
 const KIB: u64 = 1024;
 /// The size of the file that is changed here.
 const SIZE: u64 = 1024 * KIB;
-
-/// Numbers that look random, but are the same each time (xorshift64).
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % limit
-    }
-
-    fn bytes(&mut self, length: u64) -> Vec<u8> {
-        (0..length).map(|_| self.below(256) as u8).collect()
-    }
-}
 
 fn content() -> Vec<u8> {
     Random(42).bytes(SIZE)
@@ -72,11 +56,6 @@ fn mounted(
         vfs: Vfs::new(storage, options).unwrap(),
         local,
     }
-}
-
-async fn write(vfs: &Vfs, file: &File, at: u64, data: &[u8]) {
-    let written = vfs.write(file, Position::At(at), data).await;
-    assert_eq!(written.unwrap(), data.len());
 }
 
 /// Changes the file as a program does that only writes to the places that it changes.
@@ -124,6 +103,7 @@ async fn only_what_has_changed_is_sent() {
 async fn a_file_can_be_patched_again_and_again() {
     let server = patching_server().await;
     let vfs = Mounted::of(&server);
+    vfs.size("/big.bin").await; // as systems do before they open a file
     let file = vfs.open(path("/big.bin"));
     let mut expected = content();
     for i in 0..4 {
@@ -264,13 +244,6 @@ async fn whatever_is_done_to_a_file_the_server_gets_it() {
     }
 }
 
-/// Writes to a list of bytes as to a file.
-fn put(content: &mut Vec<u8>, at: u64, data: &[u8]) {
-    let (from, to) = (at as usize, at as usize + data.len());
-    content.resize(content.len().max(to), 0);
-    content[from..to].copy_from_slice(data);
-}
-
 /// Nobody is asked what the server can do for a change that is sent whole anyway.
 #[tokio::test]
 async fn what_is_small_or_has_changed_much_is_uploaded_whole() {
@@ -382,12 +355,12 @@ async fn a_server_that_does_not_answer_is_not_asked_more() {
 async fn a_server_may_take_longer_for_a_larger_file() {
     let server = patching_server().await;
     server.add_file(FILE, ROOT, vec![7; 35_000_000], "image/tiff");
-    let vfs = mounted(&server, None, Duration::from_millis(500));
+    let vfs = mounted(&server, None, Duration::from_millis(1000));
     let file = vfs.open(path("/big.bin"));
     write(&vfs, &file, 5, b"1").await;
     vfs.sync(&file).await.unwrap(); // after that it is known what the server can do
     // Longer than two times what it may usually take, as that begins anew while something is sent.
-    server.set(|s| s.delay = Duration::from_millis(1300));
+    server.set(|s| s.delay = Duration::from_millis(2300));
     write(&vfs, &file, 5, b"2").await;
     vfs.sync(&file).await.unwrap();
     server.set(|s| s.delay = Duration::ZERO);

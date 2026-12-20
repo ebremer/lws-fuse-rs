@@ -1,5 +1,6 @@
 //! Saving on this computer what the server did not take.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use super::journal::{DIRECTORY, Unsent};
+use super::partial::copy_parts;
 use crate::StoragePath;
 
 /// The most bytes of a path to use in the name of its copy, which can have 255 on most systems.
@@ -19,21 +21,44 @@ const LONGEST: usize = 200;
 const INCOMPLETE: &str = ".part";
 /// What the name of a note about a copy ends with.
 const NOTE: &str = ".json";
+/// What the name of a copy ends with that has gaps, so that nobody takes it for the file.
+const PARTIAL: &str = ".partial";
+
+/// What to say about a copy: where it is, and whether something is missing in it.
+pub(super) fn described(copy: &Path) -> String {
+    let place = copy.display();
+    let is_partial = copy.extension() == Some(OsStr::new(&PARTIAL[1..]));
+    if is_partial {
+        format!(
+            "{place} (only what was read or changed of the file, in its place, and zeros for the rest)"
+        )
+    } else {
+        place.to_string()
+    }
+}
 
 /// Copies the local file `content`, meant for `path` in the storage, to a new file in `directory`. Its
 /// name tells the time (in UTC) and the path. It only gets that once it is complete, so that a part of it
 /// is not mistaken for all if this program is ended meanwhile.
-pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::Result<PathBuf> {
+///
+/// If only some `parts` are there, the rest is not copied.
+pub(super) fn save(
+    content: &Path,
+    parts: Option<&[(u64, u64)]>,
+    path: &StoragePath,
+    directory: &Path,
+) -> io::Result<PathBuf> {
     private_files::create_dir_all(directory)?;
     let now = SystemTime::now();
     let whole_seconds = httpdate::fmt_http_date(now);
     let now = httpdate::parse_http_date(&whole_seconds).unwrap_or(now);
     let time = format_rfc3339(now).replace(['-', ':'], "");
     let mut number = 1;
+    let ending = if parts.is_some() { PARTIAL } else { "" };
     let (copy, part, mut target) = loop {
         let name = match number {
-            1 => format!("{time}-{}", flat(path)),
-            _ => format!("{time}-{number}-{}", flat(path)),
+            1 => format!("{time}-{}{ending}", flat(path)),
+            _ => format!("{time}-{number}-{}{ending}", flat(path)),
         };
         let copy = directory.join(&name);
         let part = directory.join(name + INCOMPLETE);
@@ -50,7 +75,13 @@ pub(super) fn save(content: &Path, path: &StoragePath, directory: &Path) -> io::
         number += 1;
     };
     let copied = File::open(content).and_then(|mut content| {
-        io::copy(&mut content, &mut target)?;
+        match parts {
+            Some(parts) => {
+                private_files::set_len_sparse(&target, content.metadata()?.len())?;
+                copy_parts(&content, &target, parts, true)?;
+            }
+            None => drop(io::copy(&mut content, &mut target)?),
+        }
         target.sync_all()
     });
     drop(target);
@@ -111,12 +142,17 @@ impl Note {
         self.file.sync_all()
     }
 
-    /// Notes what is true by now: the file can have been renamed, say.
+    /// Notes what is true by now: the file can have been renamed, say. What is missing in this copy of it stays so.
     pub fn update(&mut self, unsent: &Unsent) {
-        if self.written == *unsent {
+        let missing = self.written.missing.clone();
+        let unsent = Unsent {
+            missing,
+            ..unsent.clone()
+        };
+        if self.written == unsent {
             return;
         }
-        self.written = unsent.clone();
+        self.written = unsent;
         if let Err(e) = self.write_anew() {
             warn!("Cannot change {}: {e}", self.path.display());
         }
@@ -228,7 +264,7 @@ mod tests {
         let recovery = directory.path().join("a/b");
         let path = StoragePath::parse("/docs/a:b?.txt").unwrap();
 
-        let copies = [0; 3].map(|_| save(&content, &path, &recovery).unwrap());
+        let copies = [0; 3].map(|_| save(&content, None, &path, &recovery).unwrap());
         for copy in &copies {
             assert_eq!(fs::read_to_string(copy).unwrap(), "unsaved");
             let name = copy.file_name().unwrap().to_str().unwrap();
@@ -247,11 +283,26 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_with_gaps_is_not_mistaken_for_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let content = directory.path().join("content");
+        fs::write(&content, "0123456789").unwrap();
+        let recovery = directory.path().join("recovery");
+        let path = StoragePath::parse("/a.txt").unwrap();
+        let copy = save(&content, Some(&[(1, 3), (9, 10)]), &path, &recovery).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"\x0012\0\0\0\0\0\09");
+        assert!(copy.to_str().unwrap().ends_with("-a.txt.partial"));
+        assert!(described(&copy).contains("zeros for the rest"));
+        let whole = save(&content, None, &path, &recovery).unwrap();
+        assert_eq!(described(&whole), whole.display().to_string());
+    }
+
+    #[test]
     fn a_failed_copy_leaves_nothing_behind() {
         let directory = tempfile::tempdir().unwrap();
         let path = StoragePath::parse("/a.txt").unwrap();
         let recovery = directory.path().join("recovery");
-        save(&directory.path().join("missing"), &path, &recovery).unwrap_err();
+        save(&directory.path().join("missing"), None, &path, &recovery).unwrap_err();
         assert_eq!(fs::read_dir(&recovery).unwrap().count(), 0);
     }
 
@@ -265,7 +316,7 @@ mod tests {
         let recovery = directory.path().join("recovery");
         let path = StoragePath::parse("/a.bin").unwrap();
         std::thread::scope(|scope| {
-            let saving = scope.spawn(|| save(&content, &path, &recovery).unwrap());
+            let saving = scope.spawn(|| save(&content, None, &path, &recovery).unwrap());
             let mut incomplete = 0;
             while !saving.is_finished() {
                 for found in fs::read_dir(&recovery).into_iter().flatten().flatten() {

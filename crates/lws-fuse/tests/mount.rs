@@ -120,6 +120,46 @@ async fn a_large_file_is_read_with_few_requests() {
 }
 
 /// The checks that the system and programs make all the time cost no request each.
+/// A large file, and a server that takes only what has changed of it.
+async fn patching_server() -> (MockServer, Vec<u8>) {
+    let server = MockServer::start().await;
+    server.set(|s| s.patch_window = Some(8 << 20));
+    let content = pattern(40_000_000);
+    server.add_file("/alice/large.bin", ROOT, content.clone(), "image/tiff");
+    (server, content)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_is_changed_without_being_transferred() {
+    let (server, mut content) = patching_server().await;
+    let mounted = Mounted::new(&server.root(), &[]);
+    let mut options = OpenOptions::new();
+    let file = options.read(true).write(true);
+    let mut file = file.open(mounted.path("large.bin")).unwrap();
+    let mut piece = [0; 1000];
+    for at in [35_000_000, 12_345] {
+        file.seek(SeekFrom::Start(at as u64)).unwrap();
+        file.write_all(b"changed").unwrap();
+        content[at..at + 7].copy_from_slice(b"changed");
+        file.seek(SeekFrom::Start(at as u64 - 500)).unwrap();
+        file.read_exact(&mut piece).unwrap();
+        assert!(piece == content[at - 500..at + 500]);
+    }
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(b"appended").unwrap();
+    content.extend(b"appended");
+    drop(file);
+    assert!(server.content("/alice/large.bin").unwrap() == content);
+    assert_eq!(server.uploads("/alice/large.bin"), 1);
+    let patch = server.patches()[0].len();
+    let sent = server.sent();
+    assert!(
+        patch < 1000 && sent < 5_000_000,
+        "{patch} bytes there, and {sent} back"
+    );
+    assert!(std::fs::read(mounted.path("large.bin")).unwrap() == content);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn looking_around_costs_few_requests() {
     let server = MockServer::start().await;
@@ -539,6 +579,35 @@ async fn nothing_is_lost_if_the_last_uploads_are_cut_short() {
             closing.join().unwrap();
         }
     }
+}
+
+/// What is not here must not be taken for zeros by the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_a_large_file_is_not_lost_if_the_program_is_killed() {
+    let (server, mut content) = patching_server().await;
+    let mut mounted = Mounted::new(&server.root(), &[]);
+    let file = OpenOptions::new()
+        .write(true)
+        .open(mounted.path("large.bin"));
+    let mut file = file.unwrap();
+    file.seek(SeekFrom::Start(30_000_000)).unwrap();
+    file.write_all(b"changed").unwrap();
+    content[30_000_000..30_000_007].copy_from_slice(b"changed");
+    server.set(|s| s.unanswered = Some("PATCH"));
+    let closing = std::thread::spawn(move || drop(file));
+    requested(&server, "PATCH /alice/large.bin").await;
+    server.set(|s| s.unanswered = None);
+    mounted.killed_and_started_again(&server.root());
+    closing.join().unwrap();
+    let started = Instant::now();
+    while server.content("/alice/large.bin").unwrap() != content {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    mounted.has_saved(0).await;
+    assert_eq!(server.count_method("PUT"), 0);
+    let sent = server.sent();
+    assert!(sent < 5_000_000, "{sent}");
 }
 
 /// By the user, or by the system because there is no memory left.

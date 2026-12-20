@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use tracing::{debug, error, info, warn};
 
 use super::Vfs;
+use super::changes::Parts;
 use super::files::plural;
 use super::journal::{Abandoned, Unsent};
 use super::open_file::{OpenFile, Rescued};
@@ -55,7 +56,7 @@ impl Vfs {
     /// Uploads a copy as if its file had just been closed.
     fn take_up(&self, noted: Noted) {
         let mut unsent = noted.note.unsent().clone();
-        let (path, copy) = (unsent.path.clone(), noted.copy.display().to_string());
+        let (path, copy) = (unsent.path.clone(), recovery::described(&noted.copy));
         let Some(expected) = expected_later(&unsent) else {
             noted.note.delete();
             return warn!(
@@ -67,12 +68,14 @@ impl Vfs {
         let older = noted.note.older().iter().map(|copy| Rescued {
             changes: 1,
             copy: copy.clone(),
+            missing: Parts::default(),
             note: None,
         });
         let mut rescued: Vec<_> = older.collect();
         rescued.push(Rescued {
             changes: 2,
             copy: noted.copy,
+            missing: unsent.missing.clone(),
             note: Some(noted.note),
         });
         let open = match OpenFile::restored(unsent, rescued) {
@@ -111,18 +114,22 @@ fn save_all(abandoned: Abandoned, recovery: &Path, started: Option<SystemTime>) 
             continue;
         }
         let path = &entry.unsent.path;
-        let empty = std::fs::metadata(local).map(|found| found.len() == 0);
-        match empty {
-            Ok(false) => {}
-            Ok(true) if entry.complete => {}
+        let size = match std::fs::metadata(local) {
             // It was created, or cleared, and nothing had been written to it.
-            Ok(true) => continue,
+            Ok(found) if found.len() == 0 && !entry.complete => continue,
+            Ok(found) => found.len(),
             Err(e) => {
                 error!("The changes to {path} from the last time are lost: {e}");
                 continue;
             }
-        }
-        let copy = match recovery::save(local, path, recovery) {
+        };
+        let missing = &entry.unsent.missing;
+        let parts = match entry.complete {
+            _ if missing.is_empty() => None,
+            true => Some(missing.others(size)),
+            false => Some(vec![(0, size)]), // only the file itself tells what had been written by then
+        };
+        let copy = match recovery::save(local, parts.as_deref(), path, recovery) {
             Ok(copy) => copy,
             Err(e) => {
                 lost = true;
@@ -135,14 +142,14 @@ fn save_all(abandoned: Abandoned, recovery: &Path, started: Option<SystemTime>) 
         };
         if entry.complete && is_whole {
             if let Err(e) = note(&copy, &abandoned.root, &entry.unsent, &entry.saved) {
-                let copy = copy.display();
+                let copy = recovery::described(&copy);
                 warn!(
                     "{path} was not uploaded the last time. It is saved as {copy}, and has to be copied from there: {e}"
                 );
             }
             continue;
         }
-        let copy = copy.display();
+        let copy = recovery::described(&copy);
         if entry.complete {
             warn!(
                 "{path} was not uploaded before the computer went down. It is saved as {copy}. Look at it \
@@ -200,6 +207,7 @@ mod tests {
                     media_type: None,
                     expected: Expected::Nothing,
                     replaces: None,
+                    missing: Parts::default(),
                 },
                 complete: true,
                 saved: Vec::new(),

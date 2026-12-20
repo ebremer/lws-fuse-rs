@@ -13,8 +13,8 @@ use std::process::Command;
 use std::ptr::null;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use common::{Mounted, PATIENCE};
-use lws_mock::MockServer;
+use common::{Mounted, PATIENCE, pattern};
+use lws_mock::{MockServer, ROOT};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
@@ -200,6 +200,34 @@ async fn what_is_changed_in_memory_goes_to_the_newest_version() {
     arrives("what was changed after that").await;
     drop(memory);
     assert!(mounted.saved().is_empty(), "there was no conflict");
+}
+
+/// Windows reads the rest of each page that is changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_can_be_changed_in_memory() {
+    let server = MockServer::start().await;
+    server.set(|s| s.patch_window = Some(8 << 20));
+    let mut content = pattern(20_000_000);
+    server.add_file("/alice/large.bin", ROOT, content.clone(), "image/tiff");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let mut options = OpenOptions::new();
+    let opened = options.read(true).write(true);
+    let file = opened.open(mounted.path("large.bin")).unwrap();
+    let memory = Mapped::new(&file);
+    for at in [10, 9_999_999, 19_999_990] {
+        memory.change(at, "changed");
+        content[at..at + 7].copy_from_slice(b"changed");
+    }
+    drop(memory);
+    drop(file);
+    let started = Instant::now();
+    while server.content("/alice/large.bin").unwrap() != content {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.count_method("PUT"), 0);
+    assert!(server.sent() < 10_000_000, "{}", server.sent());
+    assert!(mounted.saved().is_empty());
 }
 
 /// Programs reserve space for a file before they write it, which does not make it longer.

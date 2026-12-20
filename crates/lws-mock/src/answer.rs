@@ -115,7 +115,7 @@ pub async fn answer(
         state.requests.push(line);
         (state.failures.pop().flatten(), state.settings.clone())
     };
-    if failure == Some(Failure::Stall) {
+    if failure == Some(Failure::Stall) || settings.unanswered == Some(request.method.as_str()) {
         std::future::pending::<()>().await;
     }
     let body = received(body, settings.read_pause).await?;
@@ -149,6 +149,7 @@ pub async fn answer(
     let body = if head {
         whole(Bytes::new())
     } else {
+        lock(state).sent += answer.body.len() as u64;
         match (failure, settings.trickle) {
             (Some(Failure::CutBody), _) => half(answer.body, Duration::ZERO),
             (Some(Failure::StallBody), _) => half(answer.body, Duration::MAX),
@@ -605,8 +606,9 @@ impl Resource {
 
     /// Adds the headers about the resource at `path`.
     fn describe(&self, answer: Answer, path: &str, settings: &Settings, origin: &str) -> Answer {
+        let weak = if settings.weak_etags { "W/" } else { "" };
         let mut answer = answer
-            .header(ETAG, self.etag())
+            .header(ETAG, format!("{weak}{}", self.etag()))
             .header(LAST_MODIFIED, httpdate::fmt_http_date(self.modified));
         let kind = self.kind();
         let (mut own_type, mut own_linkset) = (String::new(), String::new());
@@ -686,6 +688,9 @@ impl Resource {
         }
         let mut answer = answer.header(CONTENT_RANGE, format!("bytes {first}-{}/{size}", end - 1));
         answer.status = StatusCode::PARTIAL_CONTENT;
+        if settings.anonymous_ranges {
+            answer.headers.remove(ETAG);
+        }
         answer.body(self.data.slice(first..end))
     }
 

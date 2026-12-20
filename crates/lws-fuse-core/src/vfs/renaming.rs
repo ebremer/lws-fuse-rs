@@ -29,6 +29,7 @@ use tracing::{debug, error, info, warn};
 use super::files::{local, not_found};
 use super::journal::LocalFile;
 use super::open_file::OpenFile;
+use super::partial::LocalCopy;
 use super::renames::Rename;
 use super::{Vfs, media_type, recovery};
 use crate::storage::{
@@ -46,7 +47,7 @@ const LAST_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 
 /// A file to copy, as it was when it was read.
 struct Original {
-    file: Arc<LocalFile>,
+    copy: LocalCopy,
     media_type: Option<String>,
     /// The `ETag` that it had on the server.
     version: Option<String>,
@@ -344,7 +345,7 @@ impl Vfs {
         expected: Option<&Expected>,
     ) -> Result<Stored> {
         self.persist(rename, |uncertain| async move {
-            let source = original.file.path();
+            let source = original.copy.file.path();
             let stored = match expected {
                 None if !uncertain => {
                     let new = New::File { source, media_type };
@@ -357,7 +358,7 @@ impl Vfs {
             };
             match stored {
                 Err(e) if uncertain && e.kind() == ErrorKind::Exists => {
-                    self.unless_stored(to, &original.file, e).await
+                    self.unless_stored(to, &original.copy, e).await
                 }
                 stored => stored,
             }
@@ -840,7 +841,7 @@ impl Vfs {
                 directory.child(&name).ok()
             });
             let path = path.ok_or(std::io::ErrorKind::InvalidInput)?;
-            recovery::save(file.path(), &path, &directory)
+            recovery::save(file.path(), None, &path, &directory)
         };
         let saved = tokio::task::spawn_blocking(save).await;
         match saved.unwrap_or_else(|e| Err(e.into())) {
@@ -989,13 +990,13 @@ impl Vfs {
     async fn original(&self, path: &StoragePath) -> Result<Option<Original>> {
         let open = self.files().get(path).cloned();
         let copy = open.and_then(|open| open.state().snapshot());
-        if let Some(copy) = copy {
+        if let Some(copy) = copy.filter(|local| local.copy.is_whole()) {
             if let Expected::Version(version) = copy.expected {
                 let found = self.storage.version(path).await.ok();
                 let is_current = |now: &Version| now.etag.as_ref() == Some(&version);
                 if let Some(now) = found.filter(is_current) {
                     return Ok(Some(Original {
-                        file: copy.file,
+                        copy: copy.copy,
                         media_type: copy.media_type,
                         version: Some(version),
                         changes: Some(copy.changes),
@@ -1007,7 +1008,7 @@ impl Vfs {
         let file = LocalFile::new(&self.spool).map_err(|e| local(path, &e))?;
         let found = self.storage.download(path, file.path()).await?;
         Ok(found.map(|found| Original {
-            file: Arc::new(file),
+            copy: LocalCopy::whole(file, found.length),
             media_type: found.media_type,
             version: found.etag,
             changes: None,

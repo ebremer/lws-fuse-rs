@@ -185,6 +185,7 @@ async fn a_directory_that_takes_the_place_of_an_empty_one_keeps_its_links() {
 async fn an_open_file_keeps_its_links_and_can_be_saved_afterwards() {
     let server = server_with_links().await;
     let vfs = Mounted::of(&server);
+    vfs.size("/a.txt").await; // as systems do before they open a file
     let file = vfs.open(path("/a.txt"));
     vfs.write(&file, "+").await;
     rename(&vfs, "/a.txt", "/b.txt").await.unwrap();

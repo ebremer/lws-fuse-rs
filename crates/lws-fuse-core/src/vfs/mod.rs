@@ -7,6 +7,7 @@ mod journal;
 mod media_type;
 mod open_file;
 mod open_files;
+mod partial;
 mod read_ahead;
 mod recovery;
 mod renames;
@@ -86,6 +87,9 @@ pub struct Options {
     /// How long to wait for something to be written to a file that has been cleared or created, before
     /// it is uploaded empty; and for more changes to a file that nobody has open, as Windows makes them.
     pub empty_delay: Duration,
+    /// Of a file from this size on, only what is read is downloaded before it is changed, if the server takes changes
+    /// without the rest.
+    pub partial_from: u64,
     /// How long to wait after a failed upload before trying again; twice that after the next failure,
     /// and so on.
     pub retry_delay: Duration,
@@ -106,6 +110,7 @@ impl Default for Options {
             recovery: home.join(".lws").join("recovery"),
             started: None,
             empty_delay: Duration::from_secs(2),
+            partial_from: 8 << 20,
             retry_delay: Duration::from_secs(30),
             lose_rules: false,
             save_time: Duration::from_secs(10),

@@ -1,9 +1,12 @@
 //! Reading a storage, against the mock LWS server.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use common::{MOMENT, requested};
 use lws_client::auth::{Authenticator, BoxFuture, RequestParts, ResponseParts};
 use lws_client::{Error as RequestError, Url};
 use lws_fuse_core::storage::{Options, RangeRead, Storage};
@@ -376,6 +379,26 @@ async fn members_of_a_private_listing_are_found_by_their_usual_url() {
 
 // ---------------------------------------------------------------------- content
 
+/// Somebody can change the file between two requests for parts of it.
+#[tokio::test]
+async fn what_is_read_of_two_versions_is_of_neither() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/digits.txt", "0123456789");
+    server.set(|s| (s.max_range, s.delay) = (Some(5), MOMENT));
+    let storage = mounted(&server);
+    let digits = path("/digits.txt");
+    let change = async {
+        requested(&server, "GET /alice/digits.txt").await;
+        tokio::time::sleep(MOMENT / 2).await; // the answer is made by then, but not sent
+        server.put_file("/alice/digits.txt", "abcdefghij");
+    };
+    let (read, ()) = tokio::join!(storage.read_range(&digits, 0, 10), change);
+    let read = read.unwrap();
+    assert_eq!((&read.data[..], read.etag), (&b"01234fghij"[..], None));
+    let read = storage.read_range(&digits, 0, 10).await.unwrap();
+    assert!(read.etag.is_some());
+}
+
 #[tokio::test]
 async fn reads_only_the_range_asked_for() {
     let server = MockServer::start().await;
@@ -389,7 +412,9 @@ async fn reads_only_the_range_asked_for() {
     let expected = RangeRead {
         data: b"234".to_vec(),
         range_ignored: false,
+        etag: storage.etag(&path("/digits.txt")).await.unwrap(),
     };
+    assert!(expected.etag.is_some());
     assert_eq!(part, expected);
     for (offset, length, text) in [
         (8, 100, "89"),
