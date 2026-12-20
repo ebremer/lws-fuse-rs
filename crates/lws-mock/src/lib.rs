@@ -10,6 +10,7 @@
 //!   members; both honor `If-Match`;
 //! - `<resource>.meta` is the linkset of a resource. Where the server lets clients move resources, a
 //!   JSON Patch of its `up` link does that;
+//! - `<resource>.desc` is the description of a resource, in Turtle;
 //! - `<resource>.acl` has the access rules of a resource, if it has any of its own, where the server has
 //!   [such](AccessRules) at all;
 //! - `/storage` is the storage description, whose `StorageRoot` is `/alice/`.
@@ -22,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod descriptions;
 mod links;
 mod moving;
 mod protection;
@@ -70,6 +72,20 @@ pub struct Settings {
     /// As in the drafts before that: nothing has a description, and the links that clients have made are only
     /// in the linksets, and not in the headers.
     pub links_apart: bool,
+    /// What has a description.
+    pub descriptions: Descriptions,
+    /// The media type that it says descriptions have.
+    pub description_type: &'static str,
+    /// Answer every `GET` of a description with this status.
+    pub description_status: Option<u16>,
+    /// Answer every `PUT` of a description with this status.
+    pub description_write_status: Option<u16>,
+    /// Keep none of what is written to a description, without saying so.
+    pub forgets_descriptions: bool,
+    /// Say with each description what it is about, with a link that LWS does not define.
+    pub says_what_is_described: bool,
+    /// The origin in the links to descriptions.
+    pub description_origin: Option<String>,
     /// What it says about access rules. They are only there to be looked at: everybody may do everything.
     pub access_rules: AccessRules,
     /// The origin in the links to access rules.
@@ -176,6 +192,13 @@ impl Default for Settings {
             earlier_draft_media: false,
             user_defined_links: false,
             links_apart: false,
+            descriptions: Descriptions::OfEverything,
+            description_type: descriptions::TURTLE,
+            description_status: None,
+            description_write_status: None,
+            forgets_descriptions: false,
+            says_what_is_described: false,
+            description_origin: None,
             access_rules: AccessRules::None,
             rules_origin: None,
             rules_status: None,
@@ -236,6 +259,17 @@ pub enum PutCreates {
     OnlyFiles,
 }
 
+/// What has a description, with a link to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Descriptions {
+    /// Nothing, as in the drafts before 14 December 2026. Clients can make links with that relation.
+    None,
+    /// Everything, beside it.
+    OfEverything,
+    /// The same, but a resource in Turtle is its own description, which LWS allows.
+    OfTurtleItself,
+}
+
 /// What the server says about access rules, of which LWS says nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessRules {
@@ -277,6 +311,9 @@ struct Resource {
     links_version: u64,
     /// The links that clients have made.
     links: Vec<UserLink>,
+    /// What its description says.
+    description: String,
+    description_version: u64,
     /// It has access rules of its own.
     own_rules: bool,
     modified: SystemTime,
@@ -404,6 +441,8 @@ impl MockServer {
             version: state.versions,
             links_version: state.versions,
             links: Vec::new(),
+            description: String::new(),
+            description_version: state.versions,
             own_rules: false,
             modified: UNIX_EPOCH + NEW_YEAR,
         };
@@ -421,6 +460,23 @@ impl MockServer {
             relation: relation.to_owned(),
             target,
         });
+    }
+
+    /// Has the description of the resource at `path` say this.
+    pub fn describe(&self, path: &str, turtle: &str) {
+        let mut state = self.state();
+        state.versions += 1;
+        let version = state.versions;
+        let resource = state.resources.get_mut(path).expect("a resource");
+        resource.description = turtle.to_owned();
+        resource.description_version = version;
+    }
+
+    /// What the description of the resource at `path` says, to the letter. Nothing if there is no such resource.
+    pub fn described(&self, path: &str) -> String {
+        let state = self.state();
+        let resource = state.resources.get(path);
+        resource.map_or_else(String::new, |r| r.description.clone())
     }
 
     /// Gives the resource at `path` access rules of its own.

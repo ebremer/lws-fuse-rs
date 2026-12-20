@@ -66,7 +66,7 @@ async fn a_file_is_copied_and_then_deleted() {
         if put_creates == PutCreates::Nothing {
             expected.push("POST /alice/");
         }
-        expected.push("DELETE /alice/a.txt");
+        expected.extend(["GET /alice/a.txt.desc", "DELETE /alice/a.txt"]);
         assert_eq!(server.requests(), expected);
 
         // At once, although both were looked at just before.
@@ -583,7 +583,7 @@ async fn without_an_answer_to_the_deletion_the_copy_stays() {
     let vfs = Mounted::of(&server);
     assert_eq!(vfs.size("/a.txt").await, Some(1));
     assert_eq!(vfs.size("/b.txt").await, None);
-    server.fail_after(3, Failure::Status(500)); // one more, as the server first shows how it creates
+    server.fail_after(4, Failure::Status(500)); // one more, as the server first shows how it creates
     let failed = rename(&vfs, "/a.txt", "/b.txt").await.map(drop);
     assert_eq!(kind(failed), Some(ErrorKind::Io));
     assert_eq!(server.count("DELETE /alice/a.txt"), 1);
@@ -592,14 +592,14 @@ async fn without_an_answer_to_the_deletion_the_copy_stays() {
 
     // An answer that is lost, but the next attempt tells.
     assert!(vfs.size("/c.txt").await.is_some());
-    server.fail_after(2, Failure::Disconnect);
+    server.fail_after(3, Failure::Disconnect);
     rename(&vfs, "/c.txt", "/d.txt").await.unwrap();
     assert_eq!(server.count("DELETE /alice/c.txt"), 2);
 
     // Or the next attempt is refused, and says nothing about the first.
     assert!(vfs.size("/e.txt").await.is_some());
     server.set(|s| s.delay = PAUSE);
-    server.fail_after(2, Failure::Disconnect);
+    server.fail_after(3, Failure::Disconnect);
     let (failed, ()) = tokio::join!(rename(&vfs, "/e.txt", "/f.txt"), async {
         requested(&server, "DELETE /alice/e.txt").await;
         deleted(&server, "/alice/e.txt").await;

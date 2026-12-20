@@ -476,6 +476,7 @@ pub(super) fn are_equal(a: &Path, b: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::Beside;
     use lws_client::Url;
     use tempfile::TempDir;
 
@@ -645,8 +646,7 @@ mod tests {
             etag: Some("W/\"1\"".into()),
             media_type: None,
             modified: Some(date(2)),
-            linked: None,
-            rules: None,
+            beside: Beside::default(),
         };
         let file = LocalFile::new(&spool).unwrap();
         loaded.state().load(file, found);

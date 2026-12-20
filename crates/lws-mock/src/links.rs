@@ -6,7 +6,7 @@ use hyper::{HeaderMap, Method};
 use serde_json::{Map, Value, json};
 
 use crate::answer::{Answer, LWS, text};
-use crate::{Resource, Settings, State};
+use crate::{Descriptions, Resource, Settings, State};
 
 const LINKSET: &str = "application/linkset+json";
 
@@ -106,8 +106,8 @@ impl State {
         if let Some(parent) = &resource.parent {
             own["up"] = link(parent.clone());
         }
-        if !self.settings.links_apart {
-            own["describedby"] = link(format!("{path}.desc"));
+        if let Some(place) = resource.description_place(path, &self.settings) {
+            own["describedby"] = link(place);
         }
         if let Some(relation) = self.settings.own_relation {
             own[relation] = link(format!("{path}.own"));
@@ -226,7 +226,11 @@ fn split(linkset: &Value, path: &str, origin: &str, settings: &Settings) -> Resu
             if relation == "anchor" {
                 continue;
             }
-            let of_server = ["linkset", "describedby", "up"].contains(&relation.as_str())
+            let has_descriptions =
+                settings.descriptions != Descriptions::None && !settings.links_apart;
+            let is_description = relation == "describedby" && has_descriptions;
+            let of_server = is_description
+                || ["linkset", "up"].contains(&relation.as_str())
                 || settings.own_relation == Some(relation);
             let fixed = about == "#about" && settings.user_defined_links;
             if fixed || (about.is_empty() && of_server) {

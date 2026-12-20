@@ -20,6 +20,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
+use crate::descriptions::described_at;
 use crate::links::linkset_of;
 use crate::{AccessRules, Failure, PutCreates, Resource, Settings, State, lock};
 
@@ -256,6 +257,14 @@ impl State {
         if let Some(resource) = linkset_of(path).filter(|p| self.resources.contains_key(*p)) {
             return self.linkset(request, resource, &body, &origin);
         }
+        if let Some(resource) = described_at(path) {
+            let resource = self.resources.get_key_value(resource);
+            let place = resource
+                .and_then(|(p, r)| Some((p.clone(), r.description_place(p, &self.settings)?)));
+            if let Some((resource, _)) = place.filter(|(_, place)| place == path) {
+                return self.described(request, &resource, &body);
+            }
+        }
         if let Some(resource) = path
             .strip_suffix(".acl")
             .and_then(|p| self.resources.get(p))
@@ -371,6 +380,8 @@ impl State {
             version: self.versions,
             links_version: self.versions,
             links: Vec::new(),
+            description: String::new(),
+            description_version: self.versions,
             own_rules: false,
             modified: SystemTime::now(),
         };
@@ -610,8 +621,11 @@ impl Resource {
                 format!(r#"{linkset}; rel="linkset"; {json}{own_linkset}"#),
             )
             .header(LINK, format!(r#"<{storage}>; rel="{LWS}storage""#));
+        if let Some(place) = self.description_place(path, settings) {
+            let origin = settings.description_origin.as_deref().unwrap_or_default();
+            answer = answer.header(LINK, format!(r#"<{origin}{place}>; rel="describedby""#));
+        }
         if !settings.links_apart {
-            answer = answer.header(LINK, format!(r#"<{path}.desc>; rel="describedby""#));
             for link in &self.links {
                 answer = answer.header(LINK, link.header(&format!("{origin}{path}")));
             }

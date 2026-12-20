@@ -44,7 +44,7 @@ impl Storage {
     /// no such file any more.
     pub(crate) async fn rules_of(&self, path: &StoragePath) -> Result<Option<Url>> {
         match self.version(path).await {
-            Ok(found) => Ok(found.rules),
+            Ok(found) => Ok(found.beside.rules),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }

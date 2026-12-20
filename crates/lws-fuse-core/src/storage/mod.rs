@@ -5,6 +5,7 @@
 //! with that name.
 
 mod creating;
+mod descriptions;
 mod discovery;
 mod links;
 mod listing;
@@ -20,11 +21,14 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use lws_client::auth::{Authenticator, same_origin};
+use lws_client::model::ResourceMetadata;
 use lws_client::{Client, Error as RequestError, Url};
 use tokio::sync::OnceCell;
 
 use crate::{Error, ErrorKind, Result};
 
+pub use descriptions::Described;
+pub(crate) use descriptions::Refused;
 pub use links::Linked;
 pub(crate) use links::{UserLink, to_linkset};
 pub use listing::Member;
@@ -91,6 +95,17 @@ impl Attributes {
     }
 }
 
+/// What belongs to a file or directory on the server, but is not in it. A copy does not have it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Beside {
+    /// What may have been linked to it.
+    pub linked: Option<Linked>,
+    /// Where its description is.
+    pub described: Option<Described>,
+    /// Where its access rules are, if it has any of its own.
+    pub rules: Option<Url>,
+}
+
 /// A mounted storage, or a container in one.
 pub struct Storage {
     client: Client,
@@ -100,6 +115,8 @@ pub struct Storage {
     reported: AtomicBool,
     /// The server wants to be told which version a change replaces.
     asks_for_versions: AtomicBool,
+    /// The server sees to the descriptions of what is created.
+    has_descriptions: AtomicBool,
     /// The server has said where the access rules of something are.
     shows_rules: AtomicBool,
     /// The server may create with `PUT`.
@@ -169,6 +186,7 @@ impl Storage {
             authenticator,
             reported: AtomicBool::new(false),
             asks_for_versions: AtomicBool::new(false),
+            has_descriptions: AtomicBool::new(false),
             shows_rules: AtomicBool::new(false),
             chances: creating::Chances::default(),
             root,
@@ -181,6 +199,15 @@ impl Storage {
     /// The URL of the root container.
     pub fn root(&self) -> &Url {
         &self.root
+    }
+
+    /// What the headers of a resource say about what belongs to it.
+    fn beside(&self, found: &ResourceMetadata) -> Beside {
+        Beside {
+            linked: Linked::from_headers(found),
+            described: Described::from_headers(found),
+            rules: self.rules_link(found),
+        }
     }
 
     /// Whether `url` is on the storage's origin. Nothing else is listed or followed, so that a

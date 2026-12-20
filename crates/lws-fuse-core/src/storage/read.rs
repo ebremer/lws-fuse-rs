@@ -10,7 +10,7 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
-use super::{Attributes, Linked, Storage};
+use super::{Attributes, Beside, Storage};
 use crate::{Error, ErrorKind, Result, StoragePath};
 
 /// The bytes of a range.
@@ -34,10 +34,8 @@ pub struct Download {
     pub media_type: Option<String>,
     /// When it was last modified.
     pub modified: Option<SystemTime>,
-    /// What may have been linked to it.
-    pub linked: Option<Linked>,
-    /// Where its access rules are, if it has any of its own.
-    pub rules: Option<Url>,
+    /// What belongs to it.
+    pub beside: Beside,
 }
 
 /// What a file is at the moment, and what belongs to it.
@@ -45,10 +43,8 @@ pub struct Download {
 pub struct Version {
     /// Its `ETag`, if the server says.
     pub etag: Option<String>,
-    /// What may have been linked to it.
-    pub linked: Option<Linked>,
-    /// Where its access rules are, if it has any of its own.
-    pub rules: Option<Url>,
+    /// What belongs to it.
+    pub beside: Beside,
 }
 
 /// One answer to a range request.
@@ -107,8 +103,7 @@ impl Storage {
     pub async fn version(&self, path: &StoragePath) -> Result<Version> {
         let found = self.headers_of(path).await?;
         Ok(Version {
-            linked: Linked::from_headers(&found),
-            rules: self.rules_link(&found),
+            beside: self.beside(&found),
             etag: found.etag,
         })
     }
@@ -253,8 +248,7 @@ impl Storage {
         let found = response.metadata;
         Ok(Download {
             length,
-            linked: Linked::from_headers(&found),
-            rules: self.rules_link(&found),
+            beside: self.beside(&found),
             modified: found.last_modified_time(),
             etag: found.etag,
             media_type: found.content_type,

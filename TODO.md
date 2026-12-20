@@ -90,7 +90,7 @@ Rules that follow from this:
 | `winfsp_wrs` | 0.4 | Windows mounts | MIT |
 | `clap`, `tracing`, `tracing-subscriber` | 4.6, 0.1, 0.3 | command line, logging | MIT (clap also Apache-2.0) |
 | `tempfile`, `windows-sys`, `libc` | 3.27, 0.101, 0.2 | spool files; owner-only ACLs; flags and users | MIT or Apache-2.0 |
-| `oxttl` (Phase 8 only) | 0.2 | Turtle listings; sets the MSRV | MIT or Apache-2.0 |
+| `oxttl`, `oxrdf` | 0.2, 0.3 | descriptions, later Turtle listings; set the MSRV | MIT or Apache-2.0 |
 | `serde_json`, `percent-encoding`, `httpdate`, `bytes` | 1.0, 2.3, 1.0, 1.12 | listings, names, `Retry-After`, bodies | MIT (all but `bytes` also Apache-2.0) |
 | `lru`, `fs4` | 0.19, 1.1 | the path cache; free disk space | MIT (`fs4` also Apache-2.0) |
 | `hyper`, `hyper-util`, `http-body-util` (tests only) | 1.13, 0.1, 0.1 | mock servers; `axum` would add headers that the tests must be able to leave out | MIT |
@@ -489,9 +489,25 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *The tests guard this: of 77 deliberate breakages, 61 were caught at first, and all but one after more tests
     were added. That one cannot happen: the URLs that it looks up are known by then. Checked on 2026-12-19 with
     `lws-server` and `lwsd`.*
-- [ ] **Renamed files lose their description** (`describedby`, RDF that clients write), and everything in a renamed
-  directory does, too. Nothing in the headers says whether there is one, so each file would cost a request more. And
-  what it says about the old URL has to be about the new one.
+- [x] **Renamed files lose their description** (`describedby`, RDF that clients write), and everything in a renamed
+  directory does, too. *Now what it says is added to that of the copy, and is about the new URL
+  (`storage/descriptions.rs`). LWS has no rename, but a move leaves such metadata as it is, and deleting a file
+  deletes its description.*
+  - *It is read and written as Turtle, which each server has to offer, with `oxttl` and `oxrdf`. They are from
+    Oxigraph, and need Rust 1.87, as this does.*
+  - *The original is only deleted after the new one was read again. What the server refuses or leaves out is saved in
+    the recovery directory, and so is what is not valid Turtle.*
+  - *It costs one request for each file, as nothing in the headers says whether there is something in it. On servers of
+    earlier drafts it costs none.*
+  - *There, clients have used `describedby` for schemas, say, which many files can share. Such a link is copied like the
+    others. Nothing is written to a description if it is not certain that it is one: the server has to have given one to
+    something new, or it has to say itself what it is about.*
+  - *LWS allows RDF to be its own description. Then there is nothing to do, and it is never overwritten with one.*
+  - *The tests guard this: of 63 deliberate breakages, 57 were caught at first, and 5 after more tests were added. The
+    last one showed a condition that was not needed. Checked on 2026-12-20 with `lws-server`, on Windows and Linux.*
+- [ ] **Some editors lose links and descriptions when they save.** vim renames the old file to a backup, which has them
+  then, writes a new file, and deletes the backup. If something is created where a file was renamed from shortly
+  before, it could be given them, too. Until then `set backupcopy=yes` helps in vim.
 - [x] **Renamed files lose access rules of their own,** and have those of their directory then, so that others may be able
   to read what they could not read before. *Now they are not renamed, nor is a directory with such a thing in it
   (`storage/rules.rs`), unless the user wants that (`--lose-access-rules`). Then it is only logged.*

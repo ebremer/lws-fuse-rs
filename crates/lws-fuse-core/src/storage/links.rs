@@ -52,15 +52,29 @@ impl Linked {
     /// What the headers of a resource say about its links. `None` if it has none from clients.
     pub(super) fn from_headers(found: &ResourceMetadata) -> Option<Self> {
         let place = Place::from_headers(found)?;
+        // The draft that has descriptions, of 14 December 2026, has all links in the headers, too. Other
+        // servers have to be asked.
+        let shows_all = place.description.is_some();
+        let linked = Self::at(place, found);
+        (!linked.shown.is_empty() || !shows_all).then_some(linked)
+    }
+
+    /// The same if the server does not know of descriptions, so that the link to one is from a client.
+    pub(super) fn of_earlier_draft(found: &ResourceMetadata) -> Option<Self> {
+        let place = Place {
+            description: None,
+            ..Place::from_headers(found)?
+        };
+        Some(Self::at(place, found))
+    }
+
+    fn at(place: Place, found: &ResourceMetadata) -> Self {
         let shown = found.links.iter().filter(|link| {
             let is_own = link.is_about(&found.url, &place.resource);
             !is_own || !place.is_from_server(&link.rel, link.href.as_str())
         });
-        let shown: Vec<_> = shown.map(|link| link.to_header_value()).collect();
-        // The draft that has descriptions, of 14 December 2026, has all links in the headers, too. Other
-        // servers have to be asked.
-        let shows_all = place.description.is_some();
-        (!shown.is_empty() || !shows_all).then_some(Self { place, shown })
+        let shown = shown.map(|link| link.to_header_value()).collect();
+        Self { place, shown }
     }
 }
 
@@ -108,15 +122,9 @@ impl UserLink {
     /// The same link once things are somewhere else: what was at each URL in `moved` is now at the one that
     /// belongs to it.
     pub fn after(mut self, moved: &HashMap<Url, Url>) -> Self {
-        let now = |url: &Url| {
-            let mut whole = url.clone();
-            whole.set_fragment(None);
-            let mut now = moved.get(&whole)?.clone();
-            now.set_fragment(url.fragment());
-            Some(now)
-        };
-        self.about = now(&self.about).unwrap_or(self.about);
-        if let Some(href) = Url::parse(&self.href).ok().as_ref().and_then(now) {
+        self.about = moved_url(moved, &self.about).unwrap_or(self.about);
+        let href = Url::parse(&self.href).ok();
+        if let Some(href) = href.and_then(|href| moved_url(moved, &href)) {
             self.href = href.into();
         }
         self
@@ -136,6 +144,15 @@ impl UserLink {
             && same_url(&self.href, &other.href)
             && self.attributes == other.attributes
     }
+}
+
+/// Where that is now which was at `url`, or a part of it, if it was `moved`.
+pub(super) fn moved_url(moved: &HashMap<Url, Url>, url: &Url) -> Option<Url> {
+    let mut whole = url.clone();
+    whole.set_fragment(None);
+    let mut now = moved.get(&whole)?.clone();
+    now.set_fragment(url.fragment());
+    Some(now)
 }
 
 /// Whether two names are of the same relation. Those that are URLs have to be the same to the letter.
@@ -431,7 +448,7 @@ impl Storage {
 }
 
 /// Whether the server would say the same again.
-fn is_final(error: &Error) -> bool {
+pub(super) fn is_final(error: &Error) -> bool {
     match status(error) {
         Some(401 | 408 | 429) => false,
         Some(status) => matches!(status, 400..=499 | 501),

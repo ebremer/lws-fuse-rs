@@ -139,6 +139,7 @@ impl Storage {
         };
         if let Some(place) = place {
             self.chances.are_proven();
+            self.look_for_description(made);
             return Ok(Put::Created(Created {
                 url: place,
                 modified: made.last_modified_time(),

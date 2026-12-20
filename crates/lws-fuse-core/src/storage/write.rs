@@ -293,6 +293,9 @@ impl Storage {
                 });
             }
         };
+        if let Ok(created) = &created {
+            self.look_for_description(&created.metadata);
+        }
         let created = match created {
             Ok(created) if self.is_ours(&created.location) => Created {
                 modified: created.metadata.last_modified_time(),

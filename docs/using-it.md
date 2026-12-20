@@ -76,8 +76,8 @@ To copy and delete is what LWS leaves for a new name. It takes time for large fi
 the copy is complete, and if it is still the version that was copied.
 
 A directory is copied with everything in it, if that is not more than 1000 files and directories. With more, `mv` on
-Linux copies them one by one itself, without their links, and only the first 1000 are checked for access rules (see
-below). On Windows the rename fails: create the new directory, and move the files there.
+Linux copies them one by one itself, without their links and descriptions, and only the first 1000 are checked for
+access rules (see below). On Windows the rename fails: create the new directory, and move the files there.
 
 The links that a file or directory has on the server (in its linkset), to a licence or an author for example, go with
 it to the new name:
@@ -86,8 +86,14 @@ it to the new name:
 - A file that is replaced keeps its links, and gets those of the one that takes its place.
 - If the server does not take some, they are saved in `.lws/recovery`, and lws-fuse says so.
 
-**Lost with the old name** is the description of a file (RDF that the server keeps beside it). Programs that copy a file
-themselves, such as `cp` and the Explorer, only copy what is in it, and neither its links nor its access rules.
+So does its description, which is RDF that the server keeps beside it, such as a title or keywords. The same holds for
+that. What it says about the old URL is about the new one then, and everything else stays as it is. The content of a
+file is never changed, even if it is RDF that mentions the old URL.
+
+Programs that copy a file themselves, such as `cp` and the Explorer, only copy what is in it, and not its links, its
+description or its access rules. And some editors, such as vim, rename the old file to a backup when they save, write a
+new one, and delete the backup. The links and the description go with the backup then. In vim, `set backupcopy=yes`
+keeps them, as it writes to the old file instead.
 
 A server that can move things to another directory does it in one step, however much is in it. Nothing is lost then.
 

@@ -11,7 +11,7 @@ use lru::LruCache;
 use lws_client::Url;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{Linked, Member, Storage, listing};
+use super::{Beside, Member, Storage, listing};
 use crate::path::conventional_url;
 use crate::{Error, ErrorKind, Result, StoragePath};
 
@@ -28,21 +28,14 @@ pub struct Listing {
     members: BTreeMap<String, Member>,
     /// There are others that have the same name as one of these, and so cannot be shown.
     hides_some: bool,
-    /// What may have been linked to the directory itself.
-    linked: Option<Linked>,
-    /// Where the access rules of the directory itself are, if it has any of its own.
-    rules: Option<Url>,
+    /// What belongs to the directory itself.
+    beside: Beside,
 }
 
 impl Listing {
-    /// What may have been linked to the directory itself.
-    pub fn linked(&self) -> Option<&Linked> {
-        self.linked.as_ref()
-    }
-
-    /// Where the access rules of the directory itself are, if it has any of its own.
-    pub fn rules(&self) -> Option<&Url> {
-        self.rules.as_ref()
+    /// What belongs to the directory itself.
+    pub fn beside(&self) -> &Beside {
+        &self.beside
     }
 
     /// The member with this name.
@@ -252,8 +245,7 @@ impl Storage {
                 .await
                 .inspect_err(|e| self.forget_if_missing(path, e))?;
             if read.is_empty() {
-                listing.linked = Linked::from_headers(&page);
-                listing.rules = self.rules_link(&page);
+                listing.beside = self.beside(&page);
             }
             read.insert(url);
             for member in listing::parse(&page, &body)? {
