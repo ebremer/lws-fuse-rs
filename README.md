@@ -5,7 +5,7 @@ any program can use the files in it: Explorer, `ls`, an editor, `git`.
 
 It is one program without anything else to install but a filesystem driver. It runs on Windows and Linux, and
 follows the LWS drafts of 18 December 2026. This is the Rust counterpart of the
-[Java client](https://github.com/ebremer/lws-fuse).
+[Java client](https://github.com/ebremer/lws-fuse), without its support for servers of older drafts.
 
 ## Getting started
 

@@ -120,7 +120,7 @@ see "permission denied", and the reason is logged once.
 | `-Dlws.authServer` | `--auth-server` |
 | `-Dlws.base`, `-Dlws.mount` | the two arguments of `lws-fuse mount` |
 | `-Dlws.tokenEndpoint` | none: the provider's configuration always says where that is |
-| `-Dlws.grant=client_credentials`, `-Dlws.dpop`, `-Dlws.audience` | not yet: they are for servers of older drafts |
+| `-Dlws.grant=client_credentials`, `-Dlws.dpop`, `-Dlws.audience` | none: they are for servers of older drafts, which lws-fuse does not support |
 
 Logins are not taken over from the Java client's `credentials.properties`, so you log in once more. Many
 providers accept a refresh token only once, and the two clients would take it from each other.

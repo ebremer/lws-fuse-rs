@@ -11,20 +11,22 @@ Linux, against the LWS drafts of 2026-12-18 (`w3c/lws-protocol` `e72696c`, the n
 
 **Status:** Phases 0 to 7 and 10 are done: on Windows and Linux a storage can be mounted after signing in, and
 files can be read, changed, renamed and moved. `scripts/release.sh` builds the files of a release; none has been
-published yet. Left are servers of older drafts (Phase 8) and macOS (Phase 9).
+published yet. Left is macOS (Phase 9), which is optional. Servers of older drafts (Phase 8) were dropped on
+2026-12-20 (D4).
 
 ---
 
 ## 1. Decisions
 
-D1 and D2 were confirmed on 2026-12-19. The others are defaults, which the rest of the plan assumes.
+D1 and D2 were confirmed on 2026-12-19, and D4 was changed on 2026-12-20. The others are defaults, which the rest
+of the plan assumes.
 
 | # | Decision | Default | Why | Alternative |
 |---|---|---|---|---|
 | D1 | Protocol code | **Build on the `lws-client` Rust crate** (`D:\lws\lws-client\rust`), as a git dependency pinned to a commit | It already has discovery, listings, CRUD, linksets, token exchange, `did:key`/CID/SAML credentials and JWTs, follows `e72696c`, and is yours and MIT | Port `LWSClient` and `LwsAuthProvider` afresh: self-contained, but a second copy of security-critical code to update with every draft |
 | D2 | Where its gaps are fixed | **In `lws-client`**, where the fault is the library's (Phase 1); here otherwise | Other users of the crate benefit | Work around all of them here; possible, but means our own `Authenticator` |
 | D3 | Windows binding | **`winfsp_wrs`** (MIT) | Prebuilt bindings, works here (section 2) | `winfsp`: more active, but LGPL-3.0-only, and its build runs bindgen, which needs LLVM (not installed here) |
-| D4 | Servers of older drafts | **Supported, but late** (Phase 8) | Parity with Java, without slowing the first release | Drop it: no Turtle parser, less authorization code |
+| D4 | Servers of older drafts | **Dropped** (was Phase 8, "supported, but late") | Every server found that people can run follows the current drafts: `lws-server`, `lwsd` and Halcyon. The only others are an `lws-server` of January 2026 and a plugin for an unreleased Community Solid Server. Sending credentials to servers without an LWS challenge would need its own rules against downgrades | Support them, as the Java client does (see Out of scope for what that takes) |
 | D5 | macOS | **Last, and optional** (Phase 9) | `fuser` 0.21 needs macOS 27 and macFUSE 5.5 or later, and there is no Mac here to test on | Leave it out |
 
 D1 has one cost: crates.io refuses crates with git dependencies, so publishing there needs
@@ -90,7 +92,7 @@ Rules that follow from this:
 | `winfsp_wrs` | 0.4 | Windows mounts | MIT |
 | `clap`, `tracing`, `tracing-subscriber` | 4.6, 0.1, 0.3 | command line, logging | MIT (clap also Apache-2.0) |
 | `tempfile`, `windows-sys`, `libc` | 3.27, 0.101, 0.2 | spool files; owner-only ACLs; flags and users | MIT or Apache-2.0 |
-| `oxttl`, `oxrdf` | 0.2, 0.3 | descriptions, later Turtle listings; set the MSRV | MIT or Apache-2.0 |
+| `oxttl`, `oxrdf` | 0.2, 0.3 | descriptions and access rules; set the MSRV | MIT or Apache-2.0 |
 | `serde_json`, `percent-encoding`, `httpdate`, `bytes` | 1.0, 2.3, 1.0, 1.12 | listings, names, `Retry-After`, bodies | MIT (all but `bytes` also Apache-2.0) |
 | `lru`, `fs4` | 0.19, 1.1 | the path cache; free disk space | MIT (`fs4` also Apache-2.0) |
 | `hyper`, `hyper-util`, `http-body-util` (tests only) | 1.13, 0.1, 0.1 | mock servers; `axum` would add headers that the tests must be able to leave out | MIT |
@@ -194,8 +196,8 @@ simpler code.*
   URL with nothing there is an error, rather than an empty mount.*
 
 **Done when** the reading tests of `LWSClientTest`, `LWSClientUriTest`, `ContainerListingTest`,
-`LinksTest` and `StorageDescriptionTest` pass (those for older drafts wait for Phase 8, and those about
-the `MoveResource` capability for Phase 6).
+`LinksTest` and `StorageDescriptionTest` pass (those for older drafts are not needed, see D4, and those
+about the `MoveResource` capability wait for Phase 6).
 
 ### Phase 3: first mount (Windows, read-only)
 
@@ -265,7 +267,7 @@ missing tests were added. The last one showed a WinFsp setting to be useless, wh
 
 *Checked on 2026-12-19 on `L:`, one upload per save: VS Code 1.106 itself, PowerShell, `cmd`, `robocopy`
 and Explorer's copy engine. For Notepad only the sequence of calls that the classic one makes was tried,
-not the program. The tests about renaming came with Phase 6; those about older drafts wait for Phase 8.*
+not the program. The tests about renaming came with Phase 6; those about older drafts are not needed (D4).*
 
 ### Phase 5: Linux
 
@@ -376,16 +378,9 @@ in), with the login that was saved, and with `--auth-server`. Files were created
 and looked up on the server. This was the first server other than the mock. SAML and `cid` were only tried
 against the mock.*
 
-### Phase 8: servers of older drafts
+### Phase 8: servers of older drafts (dropped)
 
-- [ ] **P8-1** Turtle listings with in-body paging (`oxttl`). *Creating with `PUT` is done (section 6).*
-- [ ] **P8-2** Retry a refused `resource` (`invalid_target`) with the storage; accept the `id-token`
-  spelling; look for authorization server metadata in the other two places Java tries.
-- [ ] **P8-3** Servers without an LWS challenge get the credential directly, including client credentials
-  and DPoP. Never for an origin that has sent an LWS challenge: no downgrades. *That includes the challenge
-  of the drafts before 19 October 2026, which `lws-client` follows even if the origin has sent a newer one.*
-
-**Done when** the remaining Java tests pass, with the mock in its older modes.
+*Dropped on 2026-12-20 (D4). What it would have taken is under Out of scope.*
 
 ### Phase 9: macOS (optional)
 
@@ -744,3 +739,13 @@ while it uploaded 60 MB, with another file still open: the next mount uploaded t
 Notifications, type index and search, access requests and grants, extended attributes, symbolic links,
 file locks, real permissions or ownership, and quotas. `lws-client` covers the first three for
 programs that need them.
+
+Servers of older drafts (D4, once Phase 8). If one turns up that people use, this is what it would take, with the
+remaining Java tests and the mock in its older modes to show it works:
+
+- Turtle listings with paging in the body (`oxttl`). Creating with `PUT` is already done (section 6).
+- Retrying a refused `resource` (`invalid_target`) with the storage; the `id-token` spelling; and authorization
+  server metadata in the two places the Java client tries besides the one of RFC 8414.
+- Sending the credential directly to servers without an LWS challenge, including client credentials and DPoP.
+  Never to an origin that has sent an LWS challenge: no downgrades. That includes the challenge of the drafts
+  before 19 October 2026, which `lws-client` follows even if the origin has sent a newer one.
