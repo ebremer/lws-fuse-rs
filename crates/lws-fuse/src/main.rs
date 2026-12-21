@@ -41,8 +41,9 @@ struct Mount {
     /// elsewhere, a directory, which is created if it is missing
     #[arg(default_value = adapter::DEFAULT_MOUNT_POINT)]
     mount_point: String,
-    /// Rename files and directories that have access rules of their own on the server, too. They lose those:
-    /// the rules of the directory apply then, so that others may be able to read them
+    /// Rename files and directories that have access rules of their own on the server, also where those cannot be
+    /// given to the copy. They lose them then: the rules of the directory apply, so that others may be able to read
+    /// them
     #[arg(long)]
     lose_access_rules: bool,
     #[command(flatten)]

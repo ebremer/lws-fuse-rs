@@ -89,7 +89,12 @@ async fn a_file_is_not_downloaded_before_its_access_rules_are_known() {
     let server = server_with_private_file(AccessRules::Linked).await;
     let vfs = Mounted::of(&server);
     rename(&vfs, "/a.txt", "/b.txt").await.unwrap_err();
-    let expected = ["HEAD /alice/a.txt", "HEAD /alice/a.txt.acl"];
+    // And the rules themselves, to see whether they can be copied.
+    let expected = [
+        "HEAD /alice/a.txt",
+        "HEAD /alice/a.txt.acl",
+        "GET /alice/a.txt.acl",
+    ];
     assert_eq!(requests_about(&server, "/alice/a.txt"), expected);
 }
 
@@ -527,4 +532,233 @@ async fn access_rules_are_looked_for_again_in_the_background() {
         let looks = server.count("HEAD /alice/a.txt") + server.count("HEAD /alice/a.txt.acl");
         assert_eq!(looks, 3, "one of them twice");
     }
+}
+
+// ---------------------------------------------------------------------- what is copied with its rules
+
+/// Rules of Web Access Control, as a server can have them for the resource that is `named` so, in Turtle with IRIs that
+/// are relative to where the rules are.
+fn rules_of(named: &str) -> String {
+    format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+         <#owner> a acl:Authorization; acl:agent <https://alice.example/#me>;\n  \
+         acl:accessTo <{named}>; acl:mode acl:Read, acl:Write, acl:Control.\n\
+         <#group> a acl:Authorization; acl:agentGroup <https://alice.example/friends#them>;\n  \
+         acl:accessTo <{named}>; acl:mode acl:Read.\n"
+    )
+}
+
+/// The same with a rule for what is in a directory, too.
+fn rules_of_directory() -> String {
+    rules_of("./")
+        + "<#inside> a <http://www.w3.org/ns/auth/acl#Authorization>; \
+                      <http://www.w3.org/ns/auth/acl#default> <./>.\n"
+}
+
+/// What rules say, as N-Triples in the order of the alphabet, so that they can be compared.
+fn said(server: &MockServer, path: &str) -> Vec<String> {
+    let rules = server.rules(path).expect("access rules");
+    let base = format!("{}{path}.acl", server.origin());
+    let parser = oxttl::TurtleParser::new().with_base_iri(base).unwrap();
+    let mut lines: Vec<_> = parser
+        .for_slice(rules.as_bytes())
+        .map(|triple| triple.unwrap().to_string())
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// What the rules of the original said, about the copy at `now` instead.
+fn moved(before: &[String], server: &MockServer, was: &str, now: &str) -> Vec<String> {
+    let origin = server.origin();
+    let (was, now) = (format!("{origin}{was}"), format!("{origin}{now}"));
+    let mut after: Vec<_> = before.iter().map(|line| line.replace(&was, &now)).collect();
+    after.sort();
+    after
+}
+
+/// A server with access control, where `/d/a.txt` has rules of its own.
+async fn server_with_rules(access_rules: AccessRules) -> MockServer {
+    let server = MockServer::start().await;
+    server.set(|s| s.access_rules = access_rules);
+    server.put_file("/alice/d/a.txt", "secret");
+    server.set_rules("/alice/d/a.txt", &rules_of("a.txt"));
+    server
+}
+
+#[tokio::test]
+async fn a_file_gets_its_access_rules_before_anything_is_in_it() {
+    let server = server_with_rules(AccessRules::Linked).await;
+    let before = said(&server, "/alice/d/a.txt");
+    let vfs = Mounted::of(&server);
+    assert_eq!(
+        rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap(),
+        "/d/b.txt"
+    );
+    assert_eq!(server.text("/alice/d/b.txt").as_deref(), Some("secret"));
+    assert_eq!(server.text("/alice/d/a.txt"), None);
+    let expected = moved(&before, &server, "/alice/d/a.txt", "/alice/d/b.txt");
+    assert_eq!(said(&server, "/alice/d/b.txt"), expected);
+    assert_eq!(server.rules_written(), [("/alice/d/b.txt".to_owned(), 0)]);
+    assert_eq!(vfs.shown("/d/b.txt").await, "secret");
+}
+
+#[tokio::test]
+async fn a_directory_and_what_is_in_it_get_their_access_rules_before_anything_is_in_them() {
+    let server = server_with_rules(AccessRules::Linked).await;
+    server.set_rules("/alice/d/", &rules_of_directory());
+    server.put_file("/alice/d/sub/c.txt", "c");
+    server.set_rules("/alice/d/sub/", &rules_of_directory());
+    server.put_file("/alice/d/open.txt", "for all");
+    let rules = |path| said(&server, path);
+    let (d, sub, a) = (
+        rules("/alice/d/"),
+        rules("/alice/d/sub/"),
+        rules("/alice/d/a.txt"),
+    );
+    let vfs = Mounted::of(&server);
+    assert_eq!(rename(&vfs, "/d", "/e").await.unwrap(), "/e");
+    assert_eq!(vfs.names("/e").await, ["a.txt", "open.txt", "sub"]);
+    assert_eq!(
+        rules("/alice/e/"),
+        moved(&d, &server, "/alice/d/", "/alice/e/")
+    );
+    let sub_after = moved(&sub, &server, "/alice/d/sub/", "/alice/e/sub/");
+    assert_eq!(rules("/alice/e/sub/"), sub_after);
+    let a_after = moved(&a, &server, "/alice/d/a.txt", "/alice/e/a.txt");
+    assert_eq!(rules("/alice/e/a.txt"), a_after);
+    assert_eq!(server.rules("/alice/e/open.txt"), None);
+    let mut written = server.rules_written();
+    written.sort();
+    let expected = [
+        ("/alice/e/", 0),
+        ("/alice/e/a.txt", 0),
+        ("/alice/e/sub/", 0),
+    ];
+    assert_eq!(
+        written,
+        expected.map(|(path, size)| (path.to_owned(), size))
+    );
+    // The rules of each directory were there before anything was created in it.
+    let requests = server.requests();
+    let at = |request: &str| {
+        requests
+            .iter()
+            .position(|r| r.starts_with(request))
+            .unwrap()
+    };
+    assert!(at("PUT /alice/e/.acl") < at("POST /alice/e/"));
+    assert!(at("PUT /alice/e/sub/.acl") < at("POST /alice/e/sub/"));
+    assert_eq!(server.text("/alice/e/sub/c.txt").as_deref(), Some("c"));
+}
+
+#[tokio::test]
+async fn a_file_that_replaces_another_gives_it_its_access_rules_first() {
+    let server = server_with_rules(AccessRules::Linked).await;
+    server.put_file("/alice/d/b.txt", "old");
+    let before = said(&server, "/alice/d/a.txt");
+    let vfs = Mounted::of(&server);
+    assert_eq!(
+        rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap(),
+        "/d/b.txt"
+    );
+    assert_eq!(server.text("/alice/d/b.txt").as_deref(), Some("secret"));
+    let expected = moved(&before, &server, "/alice/d/a.txt", "/alice/d/b.txt");
+    assert_eq!(said(&server, "/alice/d/b.txt"), expected);
+    assert_eq!(server.rules_written(), [("/alice/d/b.txt".to_owned(), 3)]);
+}
+
+/// A server can want to be told which version of the rules is replaced, as `lws-server` does.
+#[tokio::test]
+async fn a_file_that_replaces_one_with_rules_of_its_own_gives_it_its_own() {
+    let server = server_with_rules(AccessRules::Linked).await;
+    server.set(|s| s.versions_required = true);
+    server.put_file("/alice/d/b.txt", "old");
+    server.set_rules("/alice/d/b.txt", &rules_of("nothing.txt"));
+    let before = said(&server, "/alice/d/a.txt");
+    let vfs = Mounted::of(&server);
+    assert_eq!(
+        rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap(),
+        "/d/b.txt"
+    );
+    assert_eq!(server.text("/alice/d/b.txt").as_deref(), Some("secret"));
+    let expected = moved(&before, &server, "/alice/d/a.txt", "/alice/d/b.txt");
+    assert_eq!(said(&server, "/alice/d/b.txt"), expected);
+}
+
+/// Then nobody can tell what the rules are to say, so they are not copied.
+#[tokio::test]
+async fn rules_that_are_not_those_of_web_access_control_are_not_copied() {
+    let policies = "@prefix acp: <http://www.w3.org/ns/solid/acp#>.\n\
+                    <#policy> a acp:Policy; acp:allow <http://www.w3.org/ns/auth/acl#Read>.\n";
+    let both = rules_of("a.txt") + policies;
+    for (rules, why) in [
+        (policies, "are not those of Web Access Control"),
+        (both.as_str(), "are not those of Web Access Control"),
+        ("<a> <b", "cannot be read"),
+    ] {
+        let server = server_with_rules(AccessRules::Linked).await;
+        server.set_rules("/alice/d/a.txt", rules);
+        let vfs = Mounted::of(&server);
+        let refused = rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Forbidden);
+        let message = refused.to_string();
+        assert!(message.contains("--lose-access-rules"), "{message}");
+        assert!(message.contains(why), "{message}");
+        assert_eq!(vfs.names("/d").await, ["a.txt"]);
+        assert!(server.rules_written().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_file_whose_rules_the_server_does_not_take_keeps_its_name() {
+    for (forgets, status) in [(false, Some(403)), (false, Some(405)), (true, None)] {
+        let server = server_with_rules(AccessRules::Linked).await;
+        server.set(|s| (s.forgets_rules, s.rules_write_status) = (forgets, status));
+        let vfs = Mounted::of(&server);
+        let refused = rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Forbidden, "{status:?}");
+        let message = refused.to_string();
+        assert!(message.contains("cannot be given to its copy"), "{message}");
+        assert_eq!(vfs.names("/d").await, ["a.txt"], "{status:?}");
+        assert_eq!(server.text("/alice/d/a.txt").as_deref(), Some("secret"));
+        assert!(server.has_rules("/alice/d/a.txt"));
+        // Nothing of it is elsewhere: only what was empty was there for a moment.
+        let created = server.created();
+        let copy = created
+            .iter()
+            .find(|c| c.starts_with("/alice/d/b"))
+            .unwrap();
+        assert_eq!(server.text(copy), None, "{status:?}");
+        assert_eq!(server.uploads(copy), 1, "{status:?}");
+    }
+}
+
+#[tokio::test]
+async fn whoever_wants_to_lose_access_rules_that_cannot_be_given_can() {
+    let server = server_with_rules(AccessRules::Linked).await;
+    server.set(|s| s.rules_write_status = Some(403));
+    let vfs = Mounted::but(&server, |options| options.lose_rules = true);
+    assert_eq!(
+        rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap(),
+        "/d/b.txt"
+    );
+    assert_eq!(server.text("/alice/d/b.txt").as_deref(), Some("secret"));
+    assert_eq!(server.text("/alice/d/a.txt"), None);
+}
+
+/// Where a server only links to rules that are there, nobody can tell where those of a copy would be.
+#[tokio::test]
+async fn rules_are_only_copied_where_the_copy_shows_where_they_go() {
+    let server = server_with_rules(AccessRules::LinkedIfAny).await;
+    let vfs = Mounted::of(&server);
+    let refused = rename(&vfs, "/d/a.txt", "/d/b.txt").await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Forbidden);
+    assert!(
+        refused
+            .to_string()
+            .contains("no place for the access rules"),
+        "{refused}"
+    );
+    assert_eq!(vfs.names("/d").await, ["a.txt"]);
 }

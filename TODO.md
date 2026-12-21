@@ -613,9 +613,28 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *The tests guard this: of 48 deliberate breakages, 40 were caught at first, and 7 after more tests were added. The
     last one showed a comparison that was not needed. Checked on 2026-12-20 with `lws-server` and its access rules, on
     Windows and Linux: renaming, moving, two vims, `sed -i`, Python, PowerShell and `File.Replace`.*
-- [ ] **Copy access rules, instead of refusing to rename.** The server can send them as N-Triples, in which the old URLs are
+- [x] **Copy access rules, instead of refusing to rename.** The server can send them as N-Triples, in which the old URLs are
   easy to find. To expose nothing, the copy has to be created empty, then get the rules, and only then the content.
-  Nothing in LWS says that a server takes them like that, so it would only be for Web Access Control.
+  Nothing in LWS says that a server takes them like that, so it would only be for Web Access Control. *Now a copy is
+  given the rules of the original, with what they say about the original and about its rules said about the copy and
+  its own (`give_rules` in `storage/rules.rs`). A file is created empty, gets them, and only then its content. A
+  directory gets them before anything is created in it.*
+  - *They are read before anything is copied, as N-Triples or Turtle, which costs a request more for each thing that
+    has some. Only those of Web Access Control are copied: rules of the type `acl:Authorization`, and nothing of Access
+    Control Policies. Others are refused as before, with the reason.*
+  - *What the server has then is read again, and has to say what was sent. If the server does not take them, or does
+    not show where the copy's rules would be, the empty copy is deleted again, and nothing is renamed. With
+    `--lose-access-rules` it is, without them.*
+  - *They replace whatever the copy has, also where a file replaces another: with `If-Match`, or `If-None-Match: *`
+    where it has none, as `lws-server` wants to be told.*
+  - *Some async functions are boxed now. The steps for the rules made each rename take so much more of the stack that a
+    test thread of 2 MiB overflowed in a build for debugging.*
+  - *The tests guard this: of 18 deliberate breakages, 16 were caught. One showed a check of the media type that was
+    not needed, and one needs somebody else to give the copy rules at the same moment.*
+  - *Checked on 2026-12-20 with `lws-server` in its mode for Web Access Control, on Windows: a file, a file that
+    replaced another, and a directory with rules for what is in it and a file below with rules of its own. Each copy had
+    the rules about itself, and what had none still had none. Git for Windows renames nothing in the top folder of a
+    mount in a folder (see above): it copies, and that loses them, as lws-fuse does not see a rename then.*
 - [x] **The date of a directory is late:** it comes from a listing that is kept for 2 s, so what is created in the
   directory changes its date only then. If `tar` reads it meanwhile, it says "file changed as we read it" and ends
   with 1, although the archive is complete. Reading the listing again each time would make creating many files slow.

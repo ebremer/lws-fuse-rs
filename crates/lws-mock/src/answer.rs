@@ -269,10 +269,10 @@ impl State {
         }
         if let Some(resource) = path
             .strip_suffix(".acl")
-            .and_then(|p| self.resources.get(p))
+            .filter(|p| self.resources.contains_key(*p))
         {
             if self.settings.access_rules != AccessRules::None {
-                return self.rules(request, resource);
+                return self.rules(request, resource, body);
             }
         }
         if !self.resources.contains_key(path) {
@@ -300,16 +300,60 @@ impl State {
         }
     }
 
-    /// Serves the access rules of a resource, if it has any of its own.
-    fn rules(&self, request: &Parts, resource: &Resource) -> Answer {
+    /// Serves the access rules of the resource at `path`, if it has any of its own, or replaces them.
+    fn rules(&mut self, request: &Parts, path: &str, body: Bytes) -> Answer {
+        if request.method == Method::PUT {
+            return self.write_rules(request, path, body);
+        }
+        let resource = &self.resources[path];
         match self.settings.rules_status {
             _ if !matches!(request.method, Method::GET | Method::HEAD) => Answer::status(405),
             Some(status) => Answer::status(status),
             None if !resource.own_rules => Answer::status(404),
-            None => Answer::status(200)
+            None if resource.rules.is_empty() => Answer::status(200)
                 .header(CONTENT_TYPE, "text/turtle")
                 .body("# Who may do what\n"),
+            None => Answer::status(200)
+                .header(CONTENT_TYPE, "text/turtle")
+                .header(ETAG, rules_etag(&resource.rules))
+                .body(resource.rules.clone()),
         }
+    }
+
+    /// Gives the resource at `path` the access rules in `body`, which is Turtle.
+    fn write_rules(&mut self, request: &Parts, path: &str, body: Bytes) -> Answer {
+        if let Some(status) = self.settings.rules_write_status {
+            return Answer::status(status);
+        }
+        let media_type = text(request, CONTENT_TYPE).unwrap_or_default();
+        if !["text/turtle", "application/n-triples"]
+            .iter()
+            .any(|t| media_type.starts_with(t))
+        {
+            return Answer::status(415);
+        }
+        let Ok(rules) = String::from_utf8(body.to_vec()) else {
+            return Answer::status(400);
+        };
+        let forgets = self.settings.forgets_rules;
+        let versions_required = self.settings.versions_required;
+        let resource = self.resources.get_mut(path).expect("a resource");
+        let content = resource.data.len();
+        let had = resource.own_rules;
+        let etag = had.then(|| rules_etag(&resource.rules));
+        let if_match = text(request, IF_MATCH);
+        let none = text(request, IF_NONE_MATCH) == Some("*");
+        if (none && had) || if_match.is_some_and(|wanted| etag.as_deref() != Some(wanted)) {
+            return Answer::status(412);
+        }
+        if versions_required && had && if_match.is_none() {
+            return Answer::status(428);
+        }
+        if !forgets {
+            (resource.own_rules, resource.rules) = (true, rules);
+        }
+        self.rules_written.push((path.to_owned(), content));
+        Answer::status(if had { 204 } else { 201 })
     }
 
     /// Creates a resource in the container at `path`.
@@ -387,6 +431,7 @@ impl State {
             description: String::new(),
             description_version: self.versions,
             own_rules: false,
+            rules: String::new(),
             modified: SystemTime::now(),
         };
         let mut answer = resource.describe(Answer::status(201), id, &self.settings, origin);
@@ -770,6 +815,14 @@ impl Resource {
         }
         item.into()
     }
+}
+
+/// The `ETag` of access rules that say this.
+fn rules_etag(rules: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    rules.hash(&mut hasher);
+    format!("\"rules-{:x}\"", hasher.finish())
 }
 
 /// Whether a change has to be refused, as what it is about was modified later than its `If-Unmodified-Since` says. As

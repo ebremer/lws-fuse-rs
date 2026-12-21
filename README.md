@@ -51,8 +51,9 @@ The first opens your browser to log in. The second uses a key of your own, which
   in a file of their folder, `lws-fuse-names.json`, which other programs that use the storage see.
 - **A new name means a copy.** LWS cannot rename, so the file is copied and the original deleted. To another folder
   under the same name, the server can move it at once, if it offers that.
-- **What has access rules of its own keeps its name,** as a copy would not have them, unless you
-  [want to lose them](docs/using-it.md#what-has-access-rules-of-its-own).
+- **What has access rules of its own takes them along,** where they are those of Web Access Control: the copy gets
+  them before anything is in it. Otherwise it [keeps its name](docs/using-it.md#what-has-access-rules-of-its-own),
+  unless you want to lose them.
 - **There are no permissions, links or locks.** What you may do is up to the server.
 
 [Using it](docs/using-it.md) explains this and more, and what to do when something does not work.

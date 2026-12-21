@@ -79,7 +79,12 @@ pub(crate) struct Statements {
 }
 
 impl Statements {
-    fn parse(text: &[u8], base: &Url) -> std::result::Result<Self, TurtleSyntaxError> {
+    /// These statements.
+    pub(super) fn triples(&self) -> &[Triple] {
+        &self.triples
+    }
+
+    pub(super) fn parse(text: &[u8], base: &Url) -> std::result::Result<Self, TurtleSyntaxError> {
         // Servers pass on what clients have written, with IRIs that are none to the letter.
         let parser = TurtleParser::new().lenient();
         let based = parser.clone().with_base_iri(base.as_str());
@@ -102,7 +107,7 @@ impl Statements {
 
     /// The same once things are somewhere else: what was at each URL in `moved` is now at the one that belongs to
     /// it. No blank node has the name of one in another description.
-    fn after(&self, moved: &HashMap<Url, Url>) -> Self {
+    pub(super) fn after(&self, moved: &HashMap<Url, Url>) -> Self {
         let now = |iri: &str| moved_url(moved, &Url::parse(iri).ok()?).map(String::from);
         let mut names: HashMap<_, BlankNode> = HashMap::new();
         let mut change = Change {
@@ -125,7 +130,7 @@ impl Statements {
     ///
     /// Servers give blank nodes other names, so one cannot tell whether two are the same. Only if these have
     /// been `sent` there already, it is enough that there are as many that only differ in that.
-    fn missing(&self, there: &Self, sent: bool) -> Vec<Triple> {
+    pub(super) fn missing(&self, there: &Self, sent: bool) -> Vec<Triple> {
         let known: HashSet<&Triple> = there.triples.iter().collect();
         let all = self.triples.iter();
         let (nameless, named): (Vec<_>, Vec<_>) = all.partition(|t| form(t) != **t);
@@ -157,7 +162,7 @@ impl Statements {
         self
     }
 
-    fn to_turtle(&self) -> Vec<u8> {
+    pub(super) fn to_turtle(&self) -> Vec<u8> {
         let mut serializer = TurtleSerializer::new();
         for (name, iri) in &self.prefixes {
             let with_prefix = serializer.clone().with_prefix(name, iri);
@@ -415,7 +420,7 @@ fn is_same(a: &Url, b: &Url) -> bool {
     without_fragment(a) == without_fragment(b)
 }
 
-fn without_fragment(url: &Url) -> Url {
+pub(super) fn without_fragment(url: &Url) -> Url {
     let mut url = url.clone();
     url.set_fragment(None);
     url

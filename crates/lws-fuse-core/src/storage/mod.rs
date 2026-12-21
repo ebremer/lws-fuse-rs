@@ -39,7 +39,7 @@ pub use listing::Member;
 pub use navigation::Listing;
 pub(crate) use read::Validator;
 pub use read::{Download, RangeRead, Version};
-pub(crate) use rules::Rules;
+pub(crate) use rules::{OwnRules, Rules};
 pub(crate) use write::New;
 pub use write::{Expected, Stored};
 

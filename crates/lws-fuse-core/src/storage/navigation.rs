@@ -577,7 +577,7 @@ impl Storage {
     }
 
     /// The URL of what is at `path`, or `None` if there is nothing.
-    pub(super) async fn url_of(&self, path: &StoragePath) -> Result<Option<Url>> {
+    pub(crate) async fn url_of(&self, path: &StoragePath) -> Result<Option<Url>> {
         Ok(self.node(path).await?.map(|node| node.url))
     }
 

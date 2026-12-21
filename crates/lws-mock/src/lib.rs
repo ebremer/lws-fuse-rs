@@ -94,6 +94,10 @@ pub struct Settings {
     pub rules_origin: Option<String>,
     /// Answer every request for access rules with this status.
     pub rules_status: Option<u16>,
+    /// Answer every `PUT` of access rules with this status.
+    pub rules_write_status: Option<u16>,
+    /// Keep nothing of the access rules that are written, without saying so.
+    pub forgets_rules: bool,
     /// Everything has a link with this relation, which only the server may change.
     pub own_relation: Option<&'static str>,
     /// Keep only the links about a resource itself, and only where they lead, without saying so.
@@ -230,6 +234,8 @@ impl Default for Settings {
             access_rules: AccessRules::None,
             rules_origin: None,
             rules_status: None,
+            rules_write_status: None,
+            forgets_rules: false,
             own_relation: None,
             simple_links: false,
             linkset_status: None,
@@ -356,6 +362,8 @@ struct Resource {
     description_version: u64,
     /// It has access rules of its own.
     own_rules: bool,
+    /// What they say, in Turtle. Only that they are there, and nothing that is meant to be read, if this is empty.
+    rules: String,
     modified: SystemTime,
 }
 
@@ -387,6 +395,8 @@ struct State {
     /// How many requests are being answered, and the most that there were at a time.
     answering: usize,
     most_at_once: usize,
+    /// The resources whose access rules were written over HTTP, with how much content each had then.
+    rules_written: Vec<(String, usize)>,
 }
 
 /// A running server. It stops when this is dropped.
@@ -488,6 +498,7 @@ impl MockServer {
             description: String::new(),
             description_version: state.versions,
             own_rules: false,
+            rules: String::new(),
             modified: UNIX_EPOCH + NEW_YEAR,
         };
         state.resources.insert(path.to_owned(), resource);
@@ -526,6 +537,26 @@ impl MockServer {
     /// Gives the resource at `path` access rules of its own.
     pub fn add_rules(&self, path: &str) {
         self.have_rules(path, true);
+    }
+
+    /// Gives the resource at `path` access rules of its own that say this, in Turtle.
+    pub fn set_rules(&self, path: &str, turtle: &str) {
+        let mut state = self.state();
+        let resource = state.resources.get_mut(path).expect("a resource");
+        (resource.own_rules, resource.rules) = (true, turtle.to_owned());
+    }
+
+    /// What the access rules of the resource at `path` say, if it has any of its own.
+    pub fn rules(&self, path: &str) -> Option<String> {
+        let state = self.state();
+        let resource = state.resources.get(path)?;
+        resource.own_rules.then(|| resource.rules.clone())
+    }
+
+    /// The resources whose access rules were written over HTTP, in the order in which they were, with how many bytes
+    /// of content each had then.
+    pub fn rules_written(&self) -> Vec<(String, usize)> {
+        self.state().rules_written.clone()
     }
 
     /// Takes its own access rules from the resource at `path`.

@@ -8,8 +8,8 @@
 //! The copy is also given the links that clients have made to the original, and the description that they have
 //! written. What of that the server does not take ends up in the recovery directory.
 //!
-//! Access rules that only the original has are not copied, so it is not renamed if it has any, unless the user
-//! wants that.
+//! Access rules that the original has of its own are given to the copy before anything is in it, if they are those
+//! of Web Access Control. Otherwise it is not renamed, unless the user wants that.
 //!
 //! That takes time, and for some systems too much: see [`Vfs::rename_within`].
 
@@ -33,7 +33,7 @@ use super::partial::LocalCopy;
 use super::renames::Rename;
 use super::{Vfs, media_type, recovery};
 use crate::storage::{
-    Beside, Described, Expected, Linked, New, Refused, Rules, Stored, Version, to_linkset,
+    Beside, Described, Expected, Linked, New, OwnRules, Refused, Rules, Stored, Version, to_linkset,
 };
 use crate::{Error, ErrorKind, Result, StoragePath};
 
@@ -91,6 +91,9 @@ struct Inside {
 
 /// Where each directory is after it was copied, or each file, too.
 type Places = HashMap<StoragePath, StoragePath>;
+
+/// The access rules that things have of their own, which their copies are to have, by the paths of the originals.
+type Kept = HashMap<StoragePath, OwnRules>;
 
 impl Vfs {
     /// Gives the file or directory at `from` the path `to`. The path that it has then is returned, which
@@ -288,14 +291,15 @@ impl Vfs {
         let to = &rename.to;
         // Before a large file is transferred for nothing.
         let checked = self.storage.shows_rules();
+        let mut kept = Kept::new();
         if checked {
             let file = (from.clone(), None);
-            self.check_rules(rename, vec![file]).await?;
+            kept = Box::pin(self.rules_to_copy(rename, vec![file])).await?;
         }
         let original = self.persist(rename, |_| self.original(from));
         let original = original.await?.ok_or_else(|| not_found(from))?;
         if !checked {
-            self.check_rules_of(rename, from, &original).await?;
+            kept = Box::pin(self.rules_of_original(rename, from, &original)).await?;
         }
         let replaced = if replace {
             let replaced = self.persist(rename, |_| self.storage.stat(to));
@@ -305,7 +309,16 @@ impl Vfs {
         };
         let media_type = media_type_after(from, to, original.media_type.as_deref(), replaced);
         let expected = expected_at(replace);
-        let stored = self.put_copy(rename, to, &original, &media_type, Some(&expected));
+        let rules = kept.get(from);
+        let stored = self.put_copy(
+            rename,
+            from,
+            to,
+            &original,
+            &media_type,
+            Some(&expected),
+            rules,
+        );
         let stored = stored.await?;
         self.files().let_go(to);
         let now = stored.path.clone();
@@ -340,18 +353,138 @@ impl Vfs {
         Ok(now)
     }
 
-    /// Uploads a copy of the `original` to `to`, where the server has to have what is `expected`. Without that
-    /// it is in a directory that was created for the purpose, where nothing can have its name.
+    /// Uploads a copy of the `original`, which is at `from`, to `to`, where the server has to have what is `expected`.
+    /// Without that it is in a directory that was created for the purpose, where nothing can have its name.
+    ///
+    /// If the copy is to have access `rules`, it is created empty first, and is only given the content once it has
+    /// them. Otherwise others could read it in the meantime, who may not read the original.
+    #[allow(clippy::too_many_arguments)]
     async fn put_copy(
         &self,
         rename: &Rename,
+        from: &StoragePath,
         to: &StoragePath,
         original: &Original,
         media_type: &str,
         expected: Option<&Expected>,
+        rules: Option<&OwnRules>,
+    ) -> Result<Stored> {
+        match rules {
+            None => {
+                self.upload_copy(rename, to, &original.copy, media_type, expected)
+                    .await
+            }
+            // Boxed, or each rename would take that much more of the stack.
+            Some(rules) => {
+                let copy =
+                    self.put_copy_with(rename, from, to, original, media_type, expected, rules);
+                Box::pin(copy).await
+            }
+        }
+    }
+
+    /// The same, for a copy that is to have access `rules`.
+    #[allow(clippy::too_many_arguments)]
+    async fn put_copy_with(
+        &self,
+        rename: &Rename,
+        from: &StoragePath,
+        to: &StoragePath,
+        original: &Original,
+        media_type: &str,
+        expected: Option<&Expected>,
+        rules: &OwnRules,
+    ) -> Result<Stored> {
+        let is_there = match expected {
+            Some(expected) if *expected != Expected::Nothing => self
+                .persist(rename, |_| self.storage.stat(to))
+                .await?
+                .is_some(),
+            _ => false,
+        };
+        let (place, version) = if is_there {
+            (to.clone(), expected.cloned().unwrap_or(Expected::Anything))
+        } else {
+            let empty = LocalFile::new(&self.spool).map_err(|e| local(to, &e))?;
+            let empty = LocalCopy::whole(empty, 0);
+            let stored = self
+                .upload_copy(rename, to, &empty, media_type, expected)
+                .await?;
+            let version = Expected::of(stored.etag.as_deref(), stored.modified);
+            (stored.path, version)
+        };
+        if let Err(e) = self.give_rules(rename, from, &place, rules).await {
+            if !is_there {
+                let deleted = self.storage.delete(&place, false).await;
+                deleted.unwrap_or_else(|e| warn!("{place} is left over from a rename: {e}"));
+            }
+            return Err(e);
+        }
+        let (source, place_now, version) = (original.copy.file.path(), &place, &version);
+        let stored = self.persist(rename, |uncertain| async move {
+            let stored = self
+                .storage
+                .upload(place_now, source, media_type, version)
+                .await;
+            match stored {
+                Err(e) if uncertain && e.kind() == ErrorKind::Changed => {
+                    self.unless_stored(place_now, &original.copy, e).await
+                }
+                stored => stored,
+            }
+        });
+        let stored = stored.await;
+        if stored.is_err() && !is_there {
+            // Rather than an empty file in its place.
+            let deleted = self.storage.delete(&place, false).await;
+            deleted.unwrap_or_else(|e| warn!("{place} is left over from a rename: {e}"));
+        }
+        stored
+    }
+
+    /// Gives the copy at `place` of what is at `from` the access `rules` of that. If that cannot be done, they are lost
+    /// if the user wants that, or else nothing is renamed.
+    async fn give_rules(
+        &self,
+        rename: &Rename,
+        from: &StoragePath,
+        place: &StoragePath,
+        rules: &OwnRules,
+    ) -> Result<()> {
+        let given = self.persist(rename, |_| self.storage.give_rules(place, rules));
+        let e = match given.await {
+            Err(e) if !matches!(e.kind(), ErrorKind::Io | ErrorKind::Busy) => e,
+            given => return given,
+        };
+        if self.options.lose_rules {
+            warn!(
+                "{from} has access rules of its own, which cannot be given to {place}, and are lost: {e}"
+            );
+            return Ok(());
+        }
+        let (whole, to) = (&rename.from, &rename.to);
+        let message = format!(
+            "{from} has access rules of its own, which cannot be given to its copy ({e}), so {whole} is not \
+             renamed to {to} (see --lose-access-rules)"
+        );
+        self.refused().insert(whole.clone(), to.clone());
+        if !rename.is_shown() {
+            warn!("{message}"); // the program is only told that it is not allowed to
+        }
+        Err(Error::new(ErrorKind::Forbidden, message))
+    }
+
+    /// Uploads `copy` to `to`, as [`put_copy`](Self::put_copy) does without access rules.
+    async fn upload_copy(
+        &self,
+        rename: &Rename,
+        to: &StoragePath,
+        copy: &LocalCopy,
+        media_type: &str,
+        expected: Option<&Expected>,
     ) -> Result<Stored> {
         self.persist(rename, |uncertain| async move {
-            let source = original.copy.file.path();
+            let source = copy.file.path();
             let stored = match expected {
                 None if !uncertain => {
                     let new = New::File { source, media_type };
@@ -364,7 +497,7 @@ impl Vfs {
             };
             match stored {
                 Err(e) if uncertain && e.kind() == ErrorKind::Exists => {
-                    self.unless_stored(to, &original.copy, e).await
+                    self.unless_stored(to, copy, e).await
                 }
                 stored => stored,
             }
@@ -439,6 +572,7 @@ impl Vfs {
             has_more,
         } = inside.await?;
         let checked = self.storage.shows_rules();
+        let mut kept = Kept::new();
         if checked {
             let directories = beside.iter().filter_map(|(path, beside)| {
                 let link = beside.rules.clone()?;
@@ -447,7 +581,7 @@ impl Vfs {
             let files = inside.iter().filter(|item| !item.directory);
             let files = files.map(|item| (item.path.clone(), None));
             let all = directories.chain(files).collect();
-            self.check_rules(rename, all).await?;
+            kept = Box::pin(self.rules_to_copy(rename, all)).await?;
         }
         if has_more {
             info!("{from} has too much in it to be copied here; the program has to do that");
@@ -456,7 +590,7 @@ impl Vfs {
         }
         let mut created = Vec::new();
         let copied = async {
-            let copied = self.copy_tree(rename, replace, checked, &inside, &mut created);
+            let copied = self.copy_tree(rename, replace, &kept, checked, &inside, &mut created);
             let (copied, places) = copied.await?;
             self.copy_beside_tree(rename, replace, beside, &copied, &places)
                 .await?;
@@ -500,13 +634,14 @@ impl Vfs {
         .await
     }
 
-    /// Checks that nothing of this has access rules that would be lost, or only says so if the user wants to
-    /// rename it all the same. Where the rules are is found out if that is not known yet.
-    async fn check_rules(
+    /// Finds what of this has access rules of its own, and reads them, so that the copies can be given them. If some
+    /// cannot be, as they are not those of Web Access Control, nothing is renamed, unless the user wants that all the
+    /// same. Where the rules are is found out if that is not known yet.
+    async fn rules_to_copy(
         &self,
         rename: &Rename,
         all: Vec<(StoragePath, Option<Url>)>,
-    ) -> Result<()> {
+    ) -> Result<Kept> {
         let (from, to) = (&rename.from, &rename.to);
         let looks = all.into_iter().map(|(path, link)| async move {
             let link = match link {
@@ -516,24 +651,38 @@ impl Vfs {
                         .await?
                 }
             };
-            let rules = match link {
-                Some(link) => {
-                    self.persist(rename, |_| self.storage.rules_at(&link))
-                        .await?
-                }
-                None => Rules::Inherited,
+            let Some(link) = link else {
+                return Ok((path, Rules::Inherited, None));
             };
-            Ok((path, rules))
+            let rules = self.persist(rename, |_| self.storage.rules_at(&link));
+            let rules = rules.await?;
+            if rules != Rules::Own {
+                return Ok((path, rules, None));
+            }
+            let read = self.persist(rename, |_| self.read_rules(&path, &link));
+            match read.await {
+                Ok(Some(own)) => Ok((path, Rules::Own, Some(Ok(own)))),
+                Ok(None) => Ok((path, Rules::Inherited, None)), // they are gone
+                Err(e) if matches!(e.kind(), ErrorKind::Io | ErrorKind::Busy) => Err(e),
+                Err(e) => Ok((path, Rules::Own, Some(Err(e)))),
+            }
         });
         let found: Result<Vec<_>> = several(looks.collect()).await.into_iter().collect();
         let mut found = found?;
-        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        let with = |wanted| {
-            let those = found.iter().filter(move |(_, rules)| *rules == wanted);
-            those.map(|(path, _)| path)
-        };
-        if let Some(first) = with(Rules::Own).next() {
-            let have = match with(Rules::Own).count() {
+        found.sort_by(|(a, ..), (b, ..)| a.as_str().cmp(b.as_str()));
+        let mut kept = Kept::new();
+        let mut lost = Vec::new();
+        for (path, _, read) in &mut found {
+            match read.take() {
+                Some(Ok(own)) => {
+                    kept.insert(path.clone(), own);
+                }
+                Some(Err(e)) => lost.push((path.clone(), e)),
+                None => {}
+            }
+        }
+        if let Some((first, why)) = lost.first() {
+            let have = match lost.len() {
                 1 => format!("{first} has access rules of its own"),
                 n => format!(
                     "{first} and {} more in {from} have access rules of their own",
@@ -542,7 +691,8 @@ impl Vfs {
             };
             if !self.options.lose_rules {
                 let message = format!(
-                    "{have}, which would be lost if {from} were renamed to {to} (see --lose-access-rules)"
+                    "{have}, which would be lost if {from} were renamed to {to} (see --lose-access-rules), as \
+                     they cannot be copied: {why}"
                 );
                 self.refused().insert(from.clone(), to.clone());
                 if !rename.is_shown() {
@@ -550,9 +700,12 @@ impl Vfs {
                 }
                 return Err(Error::new(ErrorKind::Forbidden, message));
             }
-            warn!("{have}, which are lost, as {from} is renamed to {to}");
+            warn!(
+                "{have}, which are lost, as {from} is renamed to {to}, and cannot be copied: {why}"
+            );
         }
-        if let Some(path) = with(Rules::Hidden).next() {
+        let hidden = found.iter().filter(|(_, rules, _)| *rules == Rules::Hidden);
+        if let Some((path, ..)) = hidden.into_iter().next() {
             if !self.rules_hidden.swap(true, Ordering::Relaxed) {
                 warn!(
                     "You may not see the access rules of {path}. If it has any of its own, they are lost now that \
@@ -560,7 +713,15 @@ impl Vfs {
                 );
             }
         }
-        Ok(())
+        Ok(kept)
+    }
+
+    /// The access rules at `link`, which what is at `path` has of its own. `None` if there are none any more.
+    async fn read_rules(&self, path: &StoragePath, link: &Url) -> Result<Option<OwnRules>> {
+        match self.storage.url_of(path).await? {
+            Some(resource) => self.storage.own_rules(link, &resource).await,
+            None => Ok(None),
+        }
     }
 
     /// What was not renamed for its access rules is not to lose them in another way. Some programs, such as vim,
@@ -597,44 +758,53 @@ impl Vfs {
     }
 
     /// The same for a file that has been read, of which nobody could know before that it may have some.
-    async fn check_rules_of(
+    async fn rules_of_original(
         &self,
         rename: &Rename,
         path: &StoragePath,
         original: &Original,
-    ) -> Result<()> {
+    ) -> Result<Kept> {
         let Some(link) = original.beside.rules.clone() else {
-            return Ok(());
+            return Ok(Kept::new());
         };
-        self.check_rules(rename, vec![(path.clone(), Some(link))])
+        self.rules_to_copy(rename, vec![(path.clone(), Some(link))])
             .await
     }
 
-    /// Copies a directory with everything `inside`. What that creates is added to `created`. If it is not
-    /// `checked` yet whether the files have access rules of their own, that is done.
+    /// Copies a directory with everything `inside`. What that creates is added to `created`. Each copy that is to have
+    /// the access rules that were `kept` has them before anything is in it. If it is not `checked` yet whether the
+    /// files have rules of their own, that is done.
     async fn copy_tree(
         &self,
         rename: &Rename,
         replace: bool,
+        kept: &Kept,
         checked: bool,
         inside: &[Item],
         created: &mut Vec<Item>,
     ) -> Result<(Vec<Copied>, Places)> {
         let (from, to) = (&rename.from, &rename.to);
         let mut places = Places::new();
-        if replace {
-            places.insert(from.clone(), to.clone());
+        let place = if replace {
+            to.clone()
         } else {
             let place = self.put_directory(rename, to, false).await?;
             created.push(Item::directory(&place));
-            places.insert(from.clone(), place);
+            place
+        };
+        if let Some(rules) = kept.get(from) {
+            Box::pin(self.give_rules(rename, from, &place, rules)).await?;
         }
+        places.insert(from.clone(), place);
         // Each comes after the one that it is in.
         let (directories, files): (Vec<_>, Vec<_>) = inside.iter().partition(|i| i.directory);
         for item in directories {
             let place = new_place(&places, &item.path)?;
             let place = self.put_directory(rename, &place, true).await?;
             created.push(Item::directory(&place));
+            if let Some(rules) = kept.get(&item.path) {
+                Box::pin(self.give_rules(rename, &item.path, &place, rules)).await?;
+            }
             places.insert(item.path.clone(), place);
         }
 
@@ -648,7 +818,11 @@ impl Vfs {
                     return Ok(None);
                 }
                 let copied = match place {
-                    Ok(place) => self.copy_into(rename, &item.path, &place, checked).await,
+                    Ok(place) => {
+                        let rules = kept.get(&item.path);
+                        let copied = self.copy_into(rename, &item.path, &place, checked, rules);
+                        copied.await
+                    }
                     Err(e) => Err(e),
                 };
                 copied.inspect_err(|_| failed.store(true, Ordering::Relaxed))
@@ -668,23 +842,27 @@ impl Vfs {
         result.map(|()| (copied, places))
     }
 
-    /// Copies a file into a directory that was created for the purpose.
+    /// Copies a file into a directory that was created for the purpose, with the access `rules` that it has of its own.
+    /// If it is not `checked` yet whether it has some, that is done.
     async fn copy_into(
         &self,
         rename: &Rename,
         from: &StoragePath,
         to: &StoragePath,
         checked: bool,
+        rules: Option<&OwnRules>,
     ) -> Result<Option<Copied>> {
         let original = self.persist(rename, |_| self.original(from));
         let Some(original) = original.await? else {
             return Ok(None);
         };
+        let mut found = Kept::new();
         if !checked {
-            self.check_rules_of(rename, from, &original).await?;
+            found = Box::pin(self.rules_of_original(rename, from, &original)).await?;
         }
+        let rules = rules.or(found.get(from));
         let media_type = media_type_after(from, to, original.media_type.as_deref(), None);
-        let stored = self.put_copy(rename, to, &original, &media_type, None);
+        let stored = self.put_copy(rename, from, to, &original, &media_type, None, rules);
         let stored = stored.await?;
         Ok(Some(original.copied(from, stored, media_type)))
     }
