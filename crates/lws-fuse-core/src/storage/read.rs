@@ -91,8 +91,19 @@ struct Part {
 
 impl Storage {
     /// The attributes of what is at `path`, or `None` if there is nothing. They come from the listing
-    /// of its directory; the file itself is only asked for when that leaves out the size.
+    /// of its directory; the file itself is only asked for when that leaves out the size, and a directory when
+    /// its date has changed since (see [`date_of`](Self::date_of)).
     pub async fn stat(&self, path: &StoragePath) -> Result<Option<Attributes>> {
+        self.stat_with(path, true).await
+    }
+
+    /// The same, but the date of a directory is the one in the listing, which can be old. For what only needs
+    /// to know whether something is there, and what.
+    pub async fn stat_as_listed(&self, path: &StoragePath) -> Result<Option<Attributes>> {
+        self.stat_with(path, false).await
+    }
+
+    async fn stat_with(&self, path: &StoragePath, dated: bool) -> Result<Option<Attributes>> {
         if path.is_root() {
             return match self.head(&self.root).await {
                 Ok(found) => Ok(Some(Attributes::directory(found.last_modified_time()))),
@@ -104,7 +115,11 @@ impl Storage {
             return Ok(None);
         };
         if member.directory {
-            return Ok(Some(Attributes::directory(member.modified)));
+            let modified = match dated {
+                true => self.date_of(path, &member).await,
+                false => member.modified,
+            };
+            return Ok(Some(Attributes::directory(modified)));
         }
         let mut attributes = Attributes {
             directory: false,

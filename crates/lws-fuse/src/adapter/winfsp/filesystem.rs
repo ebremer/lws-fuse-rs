@@ -250,7 +250,10 @@ impl FileSystemInterface for FileSystem {
         _find_reparse_point: impl Fn() -> Option<FileAttributes>,
     ) -> Result<(FileAttributes, PSecurityDescriptor, bool), NTSTATUS> {
         guarded("look up a file", || {
-            let info = self.stat("look up", &storage_path(path)?)?;
+            let path = storage_path(path)?;
+            // Without the date, which is not needed here.
+            let info = self.run("look up", &path, self.vfs.look_up(&path))?;
+            let info = file_info(&path, &info);
             Ok((info.file_attributes(), self.security.as_ptr(), false))
         })
     }
@@ -270,7 +273,8 @@ impl FileSystemInterface for FileSystem {
     ) -> Result<(Context, FileInfo), NTSTATUS> {
         guarded("open a file", || {
             let path = storage_path(path)?;
-            let info = self.stat("open", &path)?;
+            let info = self.run("open", &path, self.vfs.look_up(&path))?;
+            let info = file_info(&path, &info);
             let open = if info.file_attributes().is(FileAttributes::DIRECTORY) {
                 Open::directory(path)
             } else {

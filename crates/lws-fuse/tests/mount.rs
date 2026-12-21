@@ -710,3 +710,36 @@ async fn what_cannot_be_mounted_is_explained() {
     };
     assert!(log.contains(expected), "{log}");
 }
+
+/// A server dates a directory by what is in it. A program that looks at one right after something was created in it
+/// must see the date that it has, or `tar`, for one, finds that it has changed while it read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_has_its_new_date_at_once_without_a_request_for_each_file() {
+    let server = MockServer::start().await;
+    server.set(|s| (s.touches_containers, s.precise_dates) = (true, true));
+    server.put_file("/alice/d/a.txt", "a");
+    let mounted = Mounted::new(&server.root(), &[]);
+    let date = || {
+        std::fs::metadata(mounted.path("d"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = date();
+    let asked = || {
+        server
+            .requests()
+            .iter()
+            .filter(|r| *r == "HEAD /alice/d/")
+            .count()
+    };
+    for i in 0..5 {
+        std::fs::write(mounted.path(&format!("d/f{i}.txt")), "x").unwrap();
+    }
+    assert!(asked() <= 1, "{:?}", server.requests()); // or one, if it took a while
+    let after = date();
+    assert!(after > before);
+    // When what it says is read again from the listing.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(date(), after);
+}

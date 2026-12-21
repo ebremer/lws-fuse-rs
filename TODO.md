@@ -616,9 +616,26 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
 - [ ] **Copy access rules, instead of refusing to rename.** The server can send them as N-Triples, in which the old URLs are
   easy to find. To expose nothing, the copy has to be created empty, then get the rules, and only then the content.
   Nothing in LWS says that a server takes them like that, so it would only be for Web Access Control.
-- [ ] **The date of a directory is late:** it comes from a listing that is kept for 2 s, so what is created in the
+- [x] **The date of a directory is late:** it comes from a listing that is kept for 2 s, so what is created in the
   directory changes its date only then. If `tar` reads it meanwhile, it says "file changed as we read it" and ends
   with 1, although the archive is complete. Reading the listing again each time would make creating many files slow.
+  *Now, once this program has created, deleted or moved something in a directory, or noted names in it, its date is
+  asked for again (`HEAD`) when a program next looks at it, and only then (`date_of` in `storage/navigation.rs`). A
+  listing that is read after the change has it, too.*
+  - *Dates have whole seconds now, as in the headers. `lws-server` lists them with fractions, so the same date would
+    change when it came from the other place.*
+  - *Where the listing has no date, a directory has the time of the mount, which never changes, and nothing is asked.
+    Where the headers have none, the listing is read again.*
+  - *On Linux the kernel does not check permissions any more (`default_permissions`). The modes say nothing that the
+    server does not decide, and nobody else can use the mount. With it, the kernel asked for the attributes of a
+    directory after each file that was created in it, and each took a request: writing 300 files on `lws-server` took
+    twice as long. On Windows the directory is opened, and who may use it is checked, before each file that is created
+    in it. That is answered without the date now (`Vfs::look_up`).*
+  - *The tests guard this: of 18 deliberate breakages, 16 were caught at first, and one after a test was added. The
+    other keeps what is noted about directories that are forgotten, which costs memory, and a request now and then.*
+  - *Checked on 2026-12-20 with `lws-server`, in WSL: `tar` of a directory right after 300 files were written into it
+    said "file changed as we read it" in 2 of 5 rounds before, and in none after. Writing 300 files takes as long as
+    before, on Linux and on Windows, within what the server varies.*
 - [x] **Creating many files in one directory is slow:** before each, the whole directory is listed, to see
   whether the name is taken. *What is created, replaced, deleted or moved here is now changed in the listing that is
   kept for 2 s, too, so that it need not be read again for that. Only the size is asked

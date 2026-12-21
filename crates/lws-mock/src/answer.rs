@@ -402,6 +402,7 @@ impl State {
             answer.headers.remove(LAST_MODIFIED);
         }
         self.resources.insert(id.to_owned(), resource);
+        self.touch(parent);
         self.created.push(id.to_owned());
         self.stored.push(id.to_owned());
         answer
@@ -489,8 +490,27 @@ impl State {
         if !whole && members.any(|r| r.parent.as_deref() == Some(path)) {
             return Answer::status(409);
         }
+        let parent = self.resources.get(path).and_then(|r| r.parent.clone());
         self.remove_with_members(path);
+        if let Some(parent) = parent {
+            self.touch(&parent);
+        }
         Answer::status(204)
+    }
+
+    /// Notes that what is in the container at `path` has changed, if the server shows that in its date: at least a
+    /// second after the one before, so that a date with whole seconds tells them apart.
+    pub(crate) fn touch(&mut self, path: &str) {
+        if !self.settings.touches_containers {
+            return;
+        }
+        self.versions += 1;
+        let version = self.versions;
+        if let Some(container) = self.resources.get_mut(path) {
+            let later = container.modified + Duration::from_secs(1);
+            container.modified = SystemTime::now().max(later);
+            container.version = version;
+        }
     }
 
     fn remove_with_members(&mut self, path: &str) {
@@ -623,7 +643,10 @@ impl Resource {
 
     /// Adds the headers about the resource at `path`.
     fn describe(&self, answer: Answer, path: &str, settings: &Settings, origin: &str) -> Answer {
-        let mut answer = answer.header(LAST_MODIFIED, httpdate::fmt_http_date(self.modified));
+        let mut answer = answer;
+        if !(self.container && settings.no_dates_on_containers) {
+            answer = answer.header(LAST_MODIFIED, httpdate::fmt_http_date(self.modified));
+        }
         if let Some(etag) = self.shown_etag(settings) {
             answer = answer.header(ETAG, etag);
         }
@@ -737,7 +760,13 @@ impl Resource {
             }
         }
         if !settings.minimal_listing {
-            item.insert("modified".into(), rfc3339(self.modified).into());
+            let mut modified = rfc3339(self.modified);
+            if settings.precise_dates {
+                let since = self.modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+                let fraction = format!(".{:09}Z", since.subsec_nanos());
+                modified = modified.replace('Z', &fraction);
+            }
+            item.insert("modified".into(), modified.into());
         }
         item.into()
     }

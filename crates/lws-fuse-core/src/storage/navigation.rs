@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lru::LruCache;
 use lws_client::Url;
@@ -85,6 +86,11 @@ pub(super) struct Tree {
     nodes: Mutex<LruCache<StoragePath, Node>>,
     /// Kept for [`Options::listing_ttl`](super::Options::listing_ttl).
     listings: Mutex<HashMap<StoragePath, Slot>>,
+    /// The directories in which this program has changed what is there since they were listed, by the number of the
+    /// last such change. Servers date a directory by that, so the date that the listing has is old.
+    stale: Mutex<HashMap<StoragePath, u64>>,
+    /// How many such changes there have been.
+    changes: AtomicU64,
 }
 
 impl Default for Tree {
@@ -92,6 +98,8 @@ impl Default for Tree {
         Self {
             nodes: Mutex::new(LruCache::new(MAX_NODES)),
             listings: Mutex::default(),
+            stale: Mutex::default(),
+            changes: AtomicU64::new(0),
         }
     }
 }
@@ -99,6 +107,54 @@ impl Default for Tree {
 impl Tree {
     fn nodes(&self) -> MutexGuard<'_, LruCache<StoragePath, Node>> {
         self.nodes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stale(&self) -> MutexGuard<'_, HashMap<StoragePath, u64>> {
+        self.stale.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes that this program has changed what is in the directory at `path`.
+    fn changed_in(&self, path: &StoragePath) {
+        // The date of the root is asked for each time.
+        if !path.is_root() {
+            let number = self.changes.fetch_add(1, Ordering::SeqCst) + 1;
+            self.stale().insert(path.clone(), number);
+        }
+    }
+
+    /// The number of the last change in the directory at `path` since its date was known, if there was one.
+    fn is_stale(&self, path: &StoragePath) -> Option<u64> {
+        self.stale().get(path).copied()
+    }
+
+    /// Notes the `date` of the directory at `path`, which the server has given after the change `number`.
+    fn dated(&self, path: &StoragePath, number: u64, date: SystemTime) {
+        let mut stale = self.stale();
+        if stale.get(path) != Some(&number) {
+            return; // what it says is old again
+        }
+        stale.remove(path);
+        drop(stale);
+        self.change_listing_of(path, |members| {
+            members.get_mut(path.split()?.1)?.modified = Some(date);
+            Some(())
+        });
+    }
+
+    /// Notes that the directory at `path` has been read after the change `number`, with what is in it: the dates of
+    /// its directories are new.
+    fn listed(&self, path: &StoragePath, number: u64, listing: &Listing) {
+        let mut stale = self.stale();
+        if stale.is_empty() {
+            return;
+        }
+        for member in listing.members().filter(|member| member.directory) {
+            if let Ok(child) = path.child(&member.name) {
+                if stale.get(&child).is_some_and(|&changed| changed <= number) {
+                    stale.remove(&child);
+                }
+            }
+        }
     }
 
     fn slot(&self, path: &StoragePath, ttl: Duration) -> Slot {
@@ -121,6 +177,7 @@ impl Tree {
             nodes.pop(&p);
         }
         drop(nodes);
+        self.stale().retain(|p, _| !path.contains(p));
         let parent = path.split().map(|(parent, _)| parent);
         let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         listings.retain(|p, _| !path.contains(p) && Some(p) != parent.as_ref());
@@ -159,6 +216,9 @@ impl Tree {
             is_known.then(|| members.insert(member.name.clone(), member))
         });
         self.nodes().put(path.clone(), node);
+        if let Some((directory, _)) = path.split() {
+            self.changed_in(&directory);
+        }
     }
 
     /// Notes that this program has deleted what was at `path`.
@@ -168,6 +228,9 @@ impl Tree {
             let name = path.split()?.1;
             Some(members.remove(name))
         });
+        if let Some((directory, _)) = path.split() {
+            self.changed_in(&directory);
+        }
     }
 
     /// Forgets `path` and everything below it, but not that its directory has it.
@@ -182,6 +245,7 @@ impl Tree {
             }
         }
         drop(nodes);
+        self.stale().retain(|p, _| !path.contains(p));
         let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
         listings.retain(|p, _| !path.contains(p));
     }
@@ -226,6 +290,7 @@ impl Tree {
             listing.document = document;
             is_known.then_some(()) // or the next change could overwrite what others have noted
         });
+        self.changed_in(directory); // it is in there
     }
 
     /// Whether the last listing of a directory came with a name for what is at `url`.
@@ -339,6 +404,7 @@ impl Storage {
     }
 
     async fn fetch_listing(&self, path: &StoragePath) -> Result<Listing> {
+        let changes = self.tree.changes.load(Ordering::SeqCst);
         let container = self.container_url(path).await?;
         let names_before = self.names.changes_in(path);
         let mut listing = Listing::default();
@@ -383,7 +449,37 @@ impl Storage {
         for member in members {
             self.add_member(path, member, &mut listing);
         }
+        self.tree.listed(path, changes, &listing);
         Ok(listing)
+    }
+
+    /// Whether the date that the listing has for the directory at `path` is old, as this program has changed what
+    /// is in it since.
+    pub(crate) fn date_is_old(&self, path: &StoragePath) -> bool {
+        self.tree.is_stale(path).is_some()
+    }
+
+    /// When the directory at `path`, which its directory lists as `member`, was last modified. Servers date a directory
+    /// by what is in it. So if this program has changed that since, the date in the listing is old, and the server is
+    /// asked again. Otherwise a program that looks at the directory soon after could find that it has changed while it
+    /// read it: `tar` does. Where the listing has no date there is none to ask for, and the directory always has the
+    /// time of the mount.
+    pub(crate) async fn date_of(&self, path: &StoragePath, member: &Member) -> Option<SystemTime> {
+        let (Some(listed), Some(number)) = (member.modified, self.tree.is_stale(path)) else {
+            return member.modified;
+        };
+        let found = self.head(&member.url).await;
+        if let Some(date) = found.ok().and_then(|found| found.last_modified_time()) {
+            self.tree.dated(path, number, date);
+            return Some(date);
+        }
+        // Then it is in the listing.
+        let Some((parent, name)) = path.split() else {
+            return Some(listed);
+        };
+        let listing = self.listing(&parent, Duration::ZERO).await;
+        let again = listing.ok().and_then(|listing| listing.get(name)?.modified);
+        again.or(Some(listed))
     }
 
     /// Adds a member, unless another one has its name already, which [`tell_apart`] has seen to.

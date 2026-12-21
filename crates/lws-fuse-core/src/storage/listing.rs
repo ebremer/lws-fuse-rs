@@ -15,7 +15,7 @@
 //! `lws-client` reads listings too, but gives up on a page with one member it cannot read, which
 //! would hide a whole directory.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lws_client::Url;
 use lws_client::constants::types::{CONTAINER, DATA_RESOURCE};
@@ -117,16 +117,20 @@ fn format(representation: &Map<String, Value>) -> Option<&str> {
     Some(format).filter(|f| !f.is_empty())
 }
 
-/// An ISO 8601 time, in UTC if it names no zone.
+/// An ISO 8601 time, in UTC if it names no zone. Only its whole seconds count, as the dates in the headers have no
+/// more, and it has to be the same whether it comes from there or from here.
 fn time(text: &str) -> Option<SystemTime> {
-    parse_rfc3339(text).or_else(|| parse_rfc3339(&format!("{}Z", text.trim())))
+    let time = parse_rfc3339(text).or_else(|| parse_rfc3339(&format!("{}Z", text.trim())))?;
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => Some(UNIX_EPOCH + Duration::from_secs(since.as_secs())),
+        Err(_) => Some(time),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::{HeaderMap, StatusCode};
-    use std::time::{Duration, UNIX_EPOCH};
 
     const PROFILE: &str = r#"application/ld+json; profile="https://www.w3.org/ns/lws/v1""#;
 
@@ -241,6 +245,11 @@ mod tests {
         assert_eq!(
             only(r#"{"id": "x", "modified": "yesterday"}"#).modified,
             None
+        );
+        let precise = only(r#"{"id": "x", "modified": "2025-01-01T00:00:00.999999Z"}"#);
+        assert_eq!(
+            precise.modified,
+            Some(UNIX_EPOCH + Duration::from_secs(1_735_689_600))
         );
     }
 

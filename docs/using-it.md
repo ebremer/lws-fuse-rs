@@ -194,6 +194,9 @@ is written differently, and something that is not valid is refused.
 Your own changes show at once. Those of others take a few seconds. A file that a program has open and has changed
 stays as it is for that program.
 
+Dates are the server's, in whole seconds. Many servers change the date of a folder when something in it is created,
+deleted or moved. When you have done that, lws-fuse asks for the new date the next time a program looks.
+
 ## Unmounting
 
 Press Ctrl-C, or end the program (`SIGTERM`; on Linux `fusermount3 -u` does it, too). It first saves what is not

@@ -167,6 +167,13 @@ pub struct Settings {
     pub storage_link: Option<String>,
     /// Give created resources URIs that do not mirror the hierarchy: `/id/<number>/<name>`.
     pub flat_ids: bool,
+    /// What is created in a container, deleted from it or moved into or out of it changes its date, as with
+    /// `lws-server`.
+    pub touches_containers: bool,
+    /// Dates in listings have fractions of a second, as with `lws-server`. In headers they cannot.
+    pub precise_dates: bool,
+    /// Containers have no `Last-Modified`, but their dates are in the listings.
+    pub no_dates_on_containers: bool,
     /// Choose another name than the `Slug` for a created resource: `<slug>-srv`.
     pub rename_on_create: bool,
     /// What to do with a `PUT` to where nothing is.
@@ -256,6 +263,9 @@ impl Default for Settings {
             anchor_origin: None,
             storage_link: None,
             flat_ids: false,
+            touches_containers: false,
+            precise_dates: false,
+            no_dates_on_containers: false,
             rename_on_create: false,
             put_creates: PutCreates::Nothing,
             omit_location: false,

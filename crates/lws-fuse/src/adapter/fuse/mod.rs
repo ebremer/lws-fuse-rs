@@ -72,7 +72,9 @@ pub fn mount(vfs: Arc<Vfs>, runtime: Handle, mount_point: &str) -> Result<Mount,
         // Only the origin, since every user can see this.
         MountOption::FSName(vfs.storage().root().origin().ascii_serialization()),
         MountOption::Subtype("lws".into()),
-        MountOption::DefaultPermissions,
+        // Not `DefaultPermissions`: the modes say nothing that the server does not decide, and nobody else can use
+        // the mount. With it, the kernel asks for the attributes of a directory after each change in it, to check
+        // them, and the date of a directory that has changed costs a request (`Storage::date_of`).
         MountOption::NoDev,
         MountOption::NoSuid,
     ];

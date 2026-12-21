@@ -218,10 +218,21 @@ impl Vfs {
 
     /// What is at `path`.
     pub async fn stat(&self, path: &StoragePath) -> Result<Info> {
+        self.stat_with(path, true).await
+    }
+
+    /// The same, but the date of a directory in which something has changed lately can be old. Asking for it costs a
+    /// request, which is not worth it for what only needs to know whether something is there, and what. Windows asks
+    /// that of a directory before each file that is created in it.
+    pub async fn look_up(&self, path: &StoragePath) -> Result<Info> {
+        self.stat_with(path, false).await
+    }
+
+    async fn stat_with(&self, path: &StoragePath, dated: bool) -> Result<Info> {
         loop {
             let place = self.renames.place_of(path);
             let found = match &place {
-                Some(place) => self.find(place).await?,
+                Some(place) => self.find_with(place, dated).await?,
                 None => None,
             };
             if found.is_some() || !self.renames.is_elsewhere(path, place.as_ref()).await {
@@ -237,6 +248,10 @@ impl Vfs {
     }
 
     async fn find(&self, path: &StoragePath) -> Result<Option<Info>> {
+        self.find_with(path, true).await
+    }
+
+    async fn find_with(&self, path: &StoragePath, dated: bool) -> Result<Option<Info>> {
         let open = self.files().get(path).cloned();
         if let Some(info) = open.and_then(|open| self.local_info(&open)) {
             return Ok(Some(info));
@@ -248,8 +263,15 @@ impl Vfs {
         let found = match known {
             Some(known) => known,
             None => {
-                let found = self.storage.stat(path).await?;
-                self.recent().put_attributes(changes, path, found.clone());
+                let found = match dated {
+                    true => self.storage.stat(path).await?,
+                    false => self.storage.stat_as_listed(path).await?,
+                };
+                // Not a directory whose date is old.
+                let is_old = |a: &Attributes| a.directory && self.storage.date_is_old(path);
+                if dated || !found.as_ref().is_some_and(is_old) {
+                    self.recent().put_attributes(changes, path, found.clone());
+                }
                 found
             }
         };
@@ -382,9 +404,13 @@ impl Vfs {
                 tracing::debug!("The size of {path} is unknown: {e}");
                 self.info_of(false, 0, member.modified)
             }
+            None if member.directory => {
+                let modified = self.storage.date_of(&path, &member).await;
+                self.info_of(true, 0, modified)
+            }
             None => {
                 let size = member.size.unwrap_or_default();
-                self.info_of(member.directory, size, member.modified)
+                self.info_of(false, size, member.modified)
             }
         };
         let name = member.name;

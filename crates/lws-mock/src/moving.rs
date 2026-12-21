@@ -34,6 +34,8 @@ impl State {
             moved.parent = Some(destination.to_owned());
             moved.links_version = version;
         }
+        self.touch(&from);
+        self.touch(destination);
         if now == path {
             let etag = self.links_etag(&self.resources[path]);
             return Ok(Answer::status(204).header(ETAG, etag));
