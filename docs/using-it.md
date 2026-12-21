@@ -103,6 +103,9 @@ not read yet, rather than the beginning of one version and the end of another. O
 - Anyone who may read the folder can read the names in that file, also of files that they may not see.
 - **Names that end in `.acl`, `.acr`, `.meta` or `.desc`** are only ever suggested. Servers keep access rules and
   other things about a file under such names, and a file there could change who has access.
+- **Two things in a folder can have the same name,** where the server's URLs do not follow the folders, or where it
+  has a file and a folder of the same name. Then one has the name, where URLs that follow the folders would have it,
+  and the others have a number: `notes (2).txt`. Each keeps its number as long as nothing of that name comes or goes.
 - **Upper and lower case are different,** on Windows too.
 - **Windows does not allow** `: * ? " < > | \` in names, nor a space or a dot at the end. They are shown as similar
   looking characters of a private range, as with other programs that use WinFsp, and are the right ones on the server.

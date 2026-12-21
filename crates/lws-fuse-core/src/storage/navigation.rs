@@ -27,7 +27,8 @@ const MAX_PAGES: usize = 10_000;
 #[derive(Debug, Default, Clone)]
 pub struct Listing {
     members: BTreeMap<String, Member>,
-    /// There are others that have the same name as one of these, and so cannot be shown, or not under that.
+    /// Some cannot be shown under their names, as others have them. Which those are depends on all members, so a
+    /// change here is not made in the listing, which is read again.
     hides_some: bool,
     /// What belongs to the directory itself.
     beside: Beside,
@@ -250,6 +251,58 @@ impl Tree {
     }
 }
 
+/// Shows the `members` of the directory at `container` that have the same name under names of their own: with a
+/// number, such as `x (2).txt`, that nothing else has. The one keeps the name that a server whose URLs mirror the
+/// hierarchy would have there, or else the one whose URL comes first; the others are numbered in the order of their
+/// URLs. So each is shown under the same name each time, as long as no other comes or goes. Returns whether one was
+/// given another name.
+fn tell_apart(container: &Url, members: &mut [Member]) -> bool {
+    let mut alike: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, member) in members.iter().enumerate() {
+        alike.entry(member.name.clone()).or_default().push(i);
+    }
+    let mut taken: HashSet<String> = alike.keys().cloned().collect();
+    let mut renamed = false;
+    for (name, mut alike) in alike.into_iter().filter(|(_, alike)| alike.len() > 1) {
+        let is_expected = |member: &Member| {
+            let path = StoragePath::root().child(&name);
+            path.is_ok_and(|path| {
+                conventional_url(container, &path, member.directory) == member.url
+            })
+        };
+        alike.sort_by_key(|&i| {
+            (
+                !is_expected(&members[i]),
+                members[i].url.as_str().to_owned(),
+            )
+        });
+        let mut number = 1;
+        for &i in &alike[1..] {
+            let numbered = loop {
+                number += 1;
+                let numbered = numbered(&name, number, members[i].directory);
+                if taken.insert(numbered.clone()) {
+                    break numbered;
+                }
+            };
+            let url = &members[i].url;
+            tracing::debug!(
+                "{url} has the same name as another, {name}, so it is shown as {numbered}"
+            );
+            members[i].name = numbered;
+            renamed = true;
+        }
+    }
+    renamed
+}
+
+/// `name` with a `number`, before the extension of a file.
+fn numbered(name: &str, number: usize, directory: bool) -> String {
+    let dot = name.rfind('.').filter(|&dot| dot > 0 && !directory);
+    let (stem, extension) = name.split_at(dot.unwrap_or(name.len()));
+    format!("{stem} ({number}){extension}")
+}
+
 impl Storage {
     /// The members of the directory at `path`, as the server lists them now.
     pub async fn list(&self, path: &StoragePath) -> Result<Arc<Listing>> {
@@ -317,9 +370,15 @@ impl Storage {
             }
             first.get_or_insert(page);
         }
+        // One that is listed twice, on two pages for example, is one.
+        let mut listed = HashSet::new();
+        members.retain(|member| listed.insert(member.url.clone()));
         if let Some(page) = first {
             let names = self.give_names(path, &page, &mut members, &names_before);
             (listing.document, listing.hides_some) = names.await?;
+        }
+        if tell_apart(&container, &mut members) {
+            listing.hides_some = true;
         }
         for member in members {
             self.add_member(path, member, &mut listing);
@@ -327,7 +386,7 @@ impl Storage {
         Ok(listing)
     }
 
-    /// Adds a member, unless another one has its name already.
+    /// Adds a member, unless another one has its name already, which [`tell_apart`] has seen to.
     fn add_member(&self, directory: &StoragePath, member: Member, listing: &mut Listing) {
         let Ok(path) = directory.child(&member.name) else {
             return;
@@ -441,5 +500,87 @@ impl Storage {
         if error.kind() == ErrorKind::NotFound {
             self.tree.forget(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTAINER: &str = "https://s.example/alice/d/";
+
+    /// The names that members with these URLs and names are shown under, in the order given, and whether one is
+    /// shown under another name.
+    fn shown(members: &[(&str, &str)]) -> (Vec<String>, bool) {
+        let container = Url::parse(CONTAINER).unwrap();
+        let mut members: Vec<_> = members
+            .iter()
+            .map(|(url, name)| Member {
+                name: (*name).into(),
+                url: container.join(url).unwrap(),
+                directory: url.ends_with('/'),
+                size: None,
+                modified: None,
+                media_type: None,
+            })
+            .collect();
+        let renamed = tell_apart(&container, &mut members);
+        (members.into_iter().map(|m| m.name).collect(), renamed)
+    }
+
+    #[test]
+    fn what_has_the_name_of_another_gets_a_number() {
+        let x = [
+            ("/elsewhere/x.txt", "x.txt"),
+            ("x.txt", "x.txt"),
+            ("/other/x.txt", "x.txt"),
+        ];
+        assert_eq!(
+            shown(&x),
+            (
+                vec!["x (2).txt".into(), "x.txt".into(), "x (3).txt".into()],
+                true
+            )
+        );
+        // A file and a directory, both where the hierarchy has them: the URL that comes first.
+        let both = [("x/", "x"), ("x", "x")];
+        assert_eq!(shown(&both), (vec!["x (2)".into(), "x".into()], true));
+        let directories = [("a.b/", "a.b"), ("/o/a.b/", "a.b")];
+        assert_eq!(
+            shown(&directories),
+            (vec!["a.b".into(), "a.b (2)".into()], true)
+        );
+        let apart = [("y.txt", "y.txt"), ("/o/y.txt", "z.txt")];
+        assert_eq!(shown(&apart), (vec!["y.txt".into(), "z.txt".into()], false));
+    }
+
+    #[test]
+    fn a_number_that_another_has_is_skipped() {
+        let members = [
+            ("/o/x.txt", "x.txt"),
+            ("x%20(2).txt", "x (2).txt"),
+            ("x.txt", "x.txt"),
+        ];
+        let expected = ["x (3).txt", "x (2).txt", "x.txt"].map(String::from);
+        assert_eq!(shown(&members), (expected.to_vec(), true));
+    }
+
+    #[test]
+    fn they_are_shown_under_the_same_names_in_any_order() {
+        let mut members = [("/a/n", "n"), ("/b/n", "n"), ("/c/n", "n"), ("n", "n")];
+        let (first, _) = shown(&members);
+        members.reverse();
+        let (mut second, _) = shown(&members);
+        second.reverse();
+        assert_eq!(first, second);
+        assert_eq!(first, ["n (2)", "n (3)", "n (4)", "n"]);
+    }
+
+    #[test]
+    fn a_number_goes_before_the_extension_of_a_file() {
+        assert_eq!(numbered("x.tar.gz", 2, false), "x.tar (2).gz");
+        assert_eq!(numbered(".bashrc", 2, false), ".bashrc (2)");
+        assert_eq!(numbered("v1.2", 3, true), "v1.2 (3)");
+        assert_eq!(numbered("README", 2, false), "README (2)");
     }
 }

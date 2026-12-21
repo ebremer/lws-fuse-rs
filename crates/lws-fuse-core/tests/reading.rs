@@ -156,11 +156,17 @@ async fn members_elsewhere_and_the_container_itself_are_left_out() {
     server.override_listing(ROOT, listing.to_string());
     let storage = mounted(&server);
 
-    let expected = are(&[("x.json", false), ("dir", true)]);
+    let expected = are(&[("x.json", false), ("x (2).json", false), ("dir", true)]);
     assert_eq!(names(&storage, "/").await, expected);
     let listing = storage.list(&path("/")).await.unwrap();
     let first = listing.get("x.json").unwrap();
-    assert_eq!(first.url.as_str(), root + "x.json", "of two, the first");
+    assert_eq!(
+        first.url.as_str(),
+        root + "x.json",
+        "where the hierarchy has it"
+    );
+    let second = listing.get("x (2).json").unwrap();
+    assert_eq!(second.url.as_str(), origin + "/elsewhere/x.json");
 }
 
 #[tokio::test]

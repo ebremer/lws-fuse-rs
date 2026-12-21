@@ -608,3 +608,56 @@ async fn what_was_given_a_name_is_found_without_a_listing() {
     let found = storage.stat(&path("/a b")).await.unwrap();
     assert_eq!(found.map(|f| f.size), Some(1));
 }
+
+// ---------------------------------------------------------------------- members with the same name
+
+/// Where URLs need not mirror the hierarchy, two members of a directory can end in the same name (C-25).
+#[tokio::test]
+async fn members_with_the_same_name_are_each_shown_under_one_of_their_own() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/d/x.txt", "here");
+    server.add_file(
+        "/alice/elsewhere/x.txt",
+        "/alice/d/",
+        "elsewhere",
+        "text/plain",
+    );
+    let mounted = Mounted::of(&server);
+    assert_eq!(mounted.names("/d").await, ["x (2).txt", "x.txt"]);
+    assert_eq!(mounted.shown("/d/x.txt").await, "here");
+    assert_eq!(mounted.shown("/d/x (2).txt").await, "elsewhere");
+    mounted.save("/d/x (2).txt", "changed").await.unwrap();
+    let text = |url: &str| server.text(url);
+    assert_eq!(text("/alice/elsewhere/x.txt").as_deref(), Some("changed"));
+    assert_eq!(text("/alice/d/x.txt").as_deref(), Some("here"));
+    assert_eq!(mounted.names("/d").await, ["x (2).txt", "x.txt"]);
+    // Once it is the only one, it has the name.
+    mounted.remove_file(&path("/d/x.txt")).await.unwrap();
+    assert_eq!(mounted.names("/d").await, ["x.txt"]);
+    assert_eq!(mounted.shown("/d/x.txt").await, "changed");
+}
+
+#[tokio::test]
+async fn a_file_and_a_directory_with_the_same_name_are_both_shown() {
+    let server = MockServer::start().await;
+    server.put_file("/alice/x", "a file");
+    server.put_file("/alice/x/inside.txt", "inside");
+    let mounted = Mounted::of(&server);
+    assert_eq!(mounted.names("/").await, ["x", "x (2)"]);
+    assert_eq!(mounted.shown("/x").await, "a file");
+    assert!(mounted.stat(&path("/x (2)")).await.unwrap().directory);
+    assert_eq!(mounted.shown("/x (2)/inside.txt").await, "inside");
+    // What is created there is in the directory that is shown.
+    mounted.save_new("/x (2)/new.txt", "new").await.unwrap();
+    assert_eq!(server.text("/alice/x/new.txt").as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn a_member_whose_url_ends_in_an_empty_segment_is_shown() {
+    let server = MockServer::start().await;
+    server.add("/alice/odd//", Some("/alice/"));
+    server.add_file("/alice/odd//f.txt", "/alice/odd//", "f", "text/plain");
+    let mounted = Mounted::of(&server);
+    assert_eq!(mounted.names("/").await, ["odd"]);
+    assert_eq!(mounted.shown("/odd/f.txt").await, "f");
+}

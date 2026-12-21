@@ -129,12 +129,12 @@ pub(crate) fn conventional_url(root: &Url, path: &StoragePath, container: bool) 
     url
 }
 
-/// The name a resource is shown under: the last segment of its URL, decoded. One whose decoded form
-/// no file can have, or is not UTF-8, is shown encoded. `None` if the URL has no such segment.
+/// The name a resource is shown under: the last segment of its URL that is not empty, decoded. One whose decoded
+/// form no file can have, or is not UTF-8, is shown encoded. `None` if the URL has no such segment: then it is the
+/// root of the server, which is no member of anything in a storage.
 pub(crate) fn name_of(url: &Url) -> Option<String> {
-    let path = url.path();
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let encoded = path.rsplit('/').next().unwrap_or_default();
+    let mut segments = url.path().split('/').rev();
+    let encoded = segments.find(|segment| !segment.is_empty())?;
     let decoded = percent_decode_str(encoded).decode_utf8().ok();
     let name = decoded.filter(|name| is_name(name));
     name.map(String::from)
@@ -274,8 +274,11 @@ mod tests {
             // Not UTF-8: shown as it is, so that two of them stay apart.
             ("http://h/x/caf%E9", Some("caf%E9")),
             ("http://h/x/100%", Some("100%")),
+            // Where the last segment is empty, the one before counts.
+            ("http://h/x//", Some("x")),
+            ("http://h/x/y/?a=b", Some("y")),
             ("http://h/", None),
-            ("http://h/x//", None),
+            ("http://h//", None),
         ] {
             assert_eq!(name_of(&url(u)).as_deref(), name, "{u}");
         }

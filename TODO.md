@@ -540,7 +540,18 @@ Known limits of the Java client, with its TODO's IDs. Not needed for the first r
   - *Checked on 2026-12-20 with Halcyon, on Windows and Linux: a program reads the beginning of a file of 8 MB, another
     client replaces it, and what the program reads after that is refused ("Stale file handle" on Linux). Opened again, it
     is the new one. The servers at hand all send strong `ETag`s, so the dates were only tried with the mock.*
-- [ ] **Two members with the same name** (C-25) show as one.
+- [x] **Two members with the same name** (C-25) show as one. *Now the others are shown with a number, such as
+  `x (2).txt` (`tell_apart` in `storage/navigation.rs`). Where URLs need not follow the folders, two members of a
+  container can end in the same name, and a server can have a file and a container of the same name.*
+  - *The one keeps the name where URLs that follow the folders would have it, or else the one whose URL comes first. The
+    others are numbered in the order of their URLs, so each has the same name each time, as long as nothing of that name
+    comes or goes. A number that something else has is skipped, as is a name that something was given (section 6).*
+  - *A program can read, change, rename and delete each under its own name. Once one of them is gone, the other has the
+    name.*
+  - *A URL that ends in more than one `/` has the name of the segment before them; before, it was not shown. One without
+    any is the root of the server, which no storage has in it.*
+  - *What is listed twice, on two pages for example, is one.*
+  - *The tests guard this: of 7 deliberate breakages, all were caught.*
 - [x] **Copies lose the linkset's links** (C-24), and so do renamed files. *What is renamed keeps the links now that
   clients have made, with what they are about, their attributes and the types (`storage/links.rs`). Links between
   things that are renamed together lead to the new places.*
