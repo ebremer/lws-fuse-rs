@@ -52,11 +52,13 @@ The first opens your browser to log in. The second uses a key of your own, which
 - **A new name means a copy.** LWS cannot rename, so the file is copied and the original deleted. To another folder
   under the same name, the server can move it at once, if it offers that.
 - **What has access rules of its own takes them along,** where they are those of Web Access Control: the copy gets
-  them before anything is in it. Otherwise it [keeps its name](docs/using-it.md#what-has-access-rules-of-its-own),
+  them before anything is in it. Otherwise it [keeps its name](docs/renaming.md#what-has-access-rules-of-its-own),
   unless you want to lose them.
 - **There are no permissions, links or locks.** What you may do is up to the server.
 
-[Using it](docs/using-it.md) explains this and more, and what to do when something does not work.
+[Using it](docs/using-it.md) explains this and more, and there is a page for
+[when something does not work](docs/troubleshooting.md). All of the documentation is in [`docs`](docs/index.md), and at
+<https://ebremer.github.io/lws-fuse-rs/>.
 
 ## Building it
 
@@ -70,7 +72,8 @@ That makes `target/release/lws-fuse`. `cargo test` tries it against a server of 
 `scripts/check.sh` does that and all other checks, on Windows also for Linux, in WSL. They run on your own computer
 only, so run them before you push.
 `scripts/release.sh` builds what a release consists of: one archive for Windows, in Git Bash, and one for Linux that
-runs on every distribution. [TODO.md](TODO.md) has the plan, the design, and what was checked how.
+runs on every distribution. [Building it](docs/building.md) says more. [TODO.md](TODO.md) has the plan, the design, and
+what was checked how.
 
 ## Licence
 

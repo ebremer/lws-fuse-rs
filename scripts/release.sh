@@ -41,7 +41,11 @@ trap 'rm -rf "$stage"' EXIT
 install -d -m 755 "$stage/$name" "$stage/$name/docs"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/$program" "$stage/$name/"
 install -m 644 README.md LICENSE "$stage/$name/"
-install -m 644 docs/*.md "$stage/$name/docs/"
+# Without what is only for the site: the lines between "---" at the beginning, and the classes in "{: }".
+for page in docs/*.md; do
+    sed -E '1,/^---\r?$/d; s/\{:[^}]*\}//g' "$page" > "$stage/$name/$page"
+    chmod 644 "$stage/$name/$page"
+done
 scripts/licenses.sh "$target" > "$stage/$name/THIRD-PARTY-LICENSES.txt"
 install -m 644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$stage/$name/RUST-LIBRARY-LICENSES.html"
 

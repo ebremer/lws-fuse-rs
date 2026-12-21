@@ -1,0 +1,19 @@
+# Only for a preview of the documentation on your own computer. GitHub Pages does not read this file, and builds the
+# site with its own copy of the same gem. With Ruby 3.3:
+#
+#   cd docs
+#   bundle install
+#   bundle exec jekyll serve
+#
+# Or with Docker, from the top directory of the repository:
+#
+#   docker run --rm -it -p 4000:4000 -v "$PWD/docs:/site" -w /site ruby:3.3 \
+#     sh -c "bundle install && bundle exec jekyll serve --host 0.0.0.0"
+#
+# Then open http://localhost:4000/.
+
+source "https://rubygems.org"
+
+# What GitHub Pages has at the moment: https://pages.github.com/versions/
+gem "github-pages", "= 232", group: :jekyll_plugins
+gem "webrick", "~> 1.9"

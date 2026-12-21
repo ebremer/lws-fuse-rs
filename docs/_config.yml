@@ -1,0 +1,57 @@
+# The documentation site of lws-fuse.
+#
+# GitHub Pages builds this folder itself, with the `github-pages` gem: Settings, Pages, "Deploy from a branch",
+# `main`, `/docs`. There is no workflow for it. `Gemfile` is only for a preview on your own computer; building.md
+# says how.
+#
+# The site is this folder and nothing else. A link to anything outside of it (TODO.md, the source, scripts/) has to
+# be a whole https://github.com/ebremer/lws-fuse-rs/... URL. Links between pages go to the .md files, so that they
+# also work on GitHub, and in the archives of a release, which have these pages, too (scripts/release.sh).
+
+title: lws-fuse
+description: >-
+  Mounts a W3C Linked Web Storage (LWS) as a local drive, on Windows and Linux.
+lang: en
+repository: ebremer/lws-fuse-rs
+
+# `url` and `baseurl` are left out on purpose: GitHub Pages fills them in, and keeps them right with a domain of
+# one's own.
+
+# The theme, Just the Docs. By commit and not by tag, as a tag can be moved, and what is in it runs in the browser
+# of every reader. Releases: https://github.com/just-the-docs/just-the-docs/releases
+remote_theme: just-the-docs/just-the-docs@2ed4c0af735e95af5c0dcf7a605b07d903005b4e # v0.12.0
+
+plugins:
+  - jekyll-remote-theme
+  - jekyll-include-cache # the theme does not build without this and the next one
+  - jekyll-seo-tag
+  - jekyll-relative-links # links to .md files lead to the pages
+  - jekyll-sitemap
+
+defaults:
+  - scope: { path: "" }
+    values: { layout: default }
+
+color_scheme: light
+search_enabled: true
+search:
+  heading_level: 3
+  previews: 3
+heading_anchors: true
+enable_copy_code_button: true
+back_to_top: true
+back_to_top_text: Back to top
+
+aux_links:
+  lws-fuse on GitHub: https://github.com/ebremer/lws-fuse-rs
+
+nav_external_links:
+  - title: The LWS protocol (W3C)
+    url: https://w3c.github.io/lws-protocol/lws10-core/
+
+gh_edit_link: true
+gh_edit_link_text: Edit this page on GitHub
+gh_edit_repository: https://github.com/ebremer/lws-fuse-rs
+gh_edit_branch: main
+gh_edit_source: docs
+gh_edit_view_mode: edit

@@ -360,8 +360,8 @@ and `clone`. These were commands and not clicks: Explorer was driven through its
 - [x] **P7-7** Authentication failures become "permission denied", logged once and not per request. *An
   authorization server that fails is left alone for 10 s. If the storage cannot even be looked at without
   signing in, and that fails, it is not mounted. An option that would do nothing is an error.*
-- [x] **P7-8** A table in the docs from each `-Dlws.*` property to its new option. *In `docs/signing-in.md`,
-  with how to sign in.*
+- [x] **P7-8** A table in the docs from each `-Dlws.*` property to its new option. *In
+  `docs/java-client.md`; how to sign in is in `docs/signing-in.md`.*
 - [x] **P7-9** Not planned, found by writing the tests: on a storage that everybody may read, the first upload
   failed, as nothing had been refused before it, and a streamed body cannot be sent again. Its own refusal
   now says where to sign in (this replaces the `HEAD` of G2).
@@ -398,8 +398,8 @@ against the mock.*
   of what is new, all but one caught; that one showed a check that was not needed.*
 - [x] **P10-3** Fault tests: server killed during an upload, full disk, token expiring mid-transfer,
   several programs at once, a 5 GB file. *All as they should be, see below.*
-- [x] **P10-4** README and usage guide, adapted from the Java client's `docs/usage.md`. *`README.md`,
-  `docs/using-it.md` and, since Phase 7, `docs/signing-in.md`.*
+- [x] **P10-4** README and usage guide, adapted from the Java client's `docs/usage.md`. *`README.md`
+  and `docs`, which is also a site for GitHub Pages.*
 - [x] **P10-5** Release binaries for Windows and Linux, with checksums and a third-party licence list.
   *`scripts/release.sh` builds them on either system. Each is one file that needs nothing but the
   filesystem driver: the Linux one is linked statically (musl), the Windows one has the C runtime in it. No paths

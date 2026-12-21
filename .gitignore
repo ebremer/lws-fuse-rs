@@ -1,1 +1,7 @@
 /target
+# What a preview of the documentation leaves behind.
+/docs/_site/
+/docs/.jekyll-cache/
+/docs/.bundle/
+/docs/vendor/
+/docs/Gemfile.lock
