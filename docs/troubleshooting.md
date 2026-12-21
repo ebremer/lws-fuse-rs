@@ -30,6 +30,7 @@ lws-fuse mount https://storage.example/alice/
 | cannot mount at …: the directory is not empty | On Linux take an empty one, or one that does not exist yet |
 | something was mounted at … whose program has ended without unmounting it | Run `fusermount3 -u` on it, as it says, and try again |
 | mounting over filesystem type 0x01021997 is forbidden | In WSL, the mount point cannot be on a disk of Windows (`/mnt/c`, for example). Take a directory of Linux, such as `~/storage` |
+| No CA certificates were loaded from the system | lws-fuse goes by the certificates that your system trusts, and there are none. Install the package `ca-certificates` |
 | not found: GET … returned 404 Not Found | There is nothing at this address. Use it as the server writes it |
 | the storage has no …, or you may not see it | You are signed in as somebody who has no right to read the root of it. If you have access to a container in it, mount that |
 | the storage description … cannot be used | The server describes the storage in a way that LWS does not have |

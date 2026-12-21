@@ -72,11 +72,13 @@ If you mend a fault, add a test that fails without that. To see whether it does,
 
 ## A release
 
-`scripts/release.sh` builds the archive for the system that it runs on, and its checksum, in `target/dist`:
+`scripts/release.sh` builds what a release has for the system that it runs on, and checksums, in `target/dist`:
 
 - on Windows, in Git Bash, `lws-fuse-<version>-x86_64-windows.zip`, which needs no Visual C++ runtime;
 - on Linux `lws-fuse-<version>-x86_64-linux.tar.gz`, which is linked statically, and so runs on every distribution. That needs
-  `rustup target add x86_64-unknown-linux-musl` and `musl-gcc`, which is in the package `musl-tools` on Debian and Ubuntu.
+  `rustup target add x86_64-unknown-linux-musl` and `musl-gcc`, which is in the package `musl-tools` on Debian and Ubuntu;
+- on Linux also `lws-fuse_<version>_amd64.deb`, the package for Debian and Ubuntu. `scripts/deb.sh` makes it of the archive,
+  with `dpkg-deb`, so the same program is in both.
 
 The licences of everything in the program are collected from the dependencies. If one has no licence file, the script says so,
 and the text has to be added to `scripts/licenses`.

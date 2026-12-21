@@ -29,10 +29,23 @@ You need no administrator's rights to mount a storage after that.
 
 ## lws-fuse
 
-Look at the [releases](https://github.com/ebremer/lws-fuse-rs/releases). Each has an archive for Windows and one for
-Linux, which runs on every distribution. If there is none yet, [build it yourself](building.md).
+Take it from the [releases](https://github.com/ebremer/lws-fuse-rs/releases), or [build it yourself](building.md). Each
+release has an archive for Windows, one for Linux, which runs on every distribution, and a package for Debian and Ubuntu.
 
-Each archive has a file with its checksum, to see whether it has arrived as it was made. On Linux:
+### The package for Debian and Ubuntu
+
+Download `lws-fuse_0.1.0_amd64.deb`, and install it in the directory where it is:
+
+```
+sudo apt install ./lws-fuse_0.1.0_amd64.deb
+```
+
+That installs `fuse3` and `ca-certificates` as well, if they are missing. The documentation and the licences are in `/usr/share/doc/lws-fuse` then.
+There are no updates by `apt upgrade`: for a new version, install its package in the same way.
+
+### An archive
+
+Each file has another with its checksum, to see whether it has arrived as it was made. On Linux:
 
 ```
 sha256sum -c lws-fuse-0.1.0-x86_64-linux.tar.gz.sha256
@@ -70,7 +83,7 @@ It keeps running as long as the storage is mounted, so go on in another terminal
 
 ## Removing it
 
-Delete the program. What it keeps is in the directory `.lws` in your home directory. Before you delete that, look at
+Delete the program, or run `sudo apt remove lws-fuse` if you have installed the package. What it keeps is in the directory `.lws` in your home directory. Before you delete that, look at
 two things in it:
 
 - `recovery` has [changes that could not be uploaded](recovery.md).

@@ -404,7 +404,8 @@ against the mock.*
   *`scripts/release.sh` builds them on either system. Each is one file that needs nothing but the
   filesystem driver: the Linux one is linked statically (musl), the Windows one has the C runtime in it. No paths
   of the computer that built them are left in them. The licence list has the licence files that each crate comes
-  with. Nothing is signed, so Windows may warn of an unknown publisher.*
+  with. Nothing is signed, so Windows may warn of an unknown publisher. Since 2026-12-21 there is a package for
+  Debian and Ubuntu, too, which `scripts/deb.sh` makes of the archive for Linux.*
 - [x] **P10-6** Not planned, found by P10-1 and P10-3:
   - Both servers refuse to replace a file unless told which version (`428`). Saving over a file, and renaming
     onto one, as most editors save, failed on them. The client now asks for the version and names it.

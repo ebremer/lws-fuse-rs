@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the files of a release for the system it runs on, in target/dist: an archive and its checksum.
 # On Windows it runs in Git Bash. On Linux it needs the target x86_64-unknown-linux-musl (`rustup target
-# add`) and musl-gcc (the package musl-tools).
+# add`) and musl-gcc (the package musl-tools), and also makes a package for Debian and Ubuntu, with dpkg-deb.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -24,6 +24,8 @@ case "$(uname -s)" in
         system=linux program=lws-fuse target=x86_64-unknown-linux-musl
         export CC_x86_64_unknown_linux_musl=musl-gcc
         flags=()
+        # In memory, as the directory for temporary files can be on a disk of Windows, where all files have the mode 777.
+        export TMPDIR=/dev/shm
         ;;
     *) echo "There are no releases for $(uname -s)." >&2 && exit 1 ;;
 esac
@@ -59,3 +61,4 @@ else
 fi
 (cd "$dist" && sha256sum "$archive" > "$archive.sha256")
 echo "$dist/$archive"
+[ $system = windows ] || scripts/deb.sh "$dist/$archive"
